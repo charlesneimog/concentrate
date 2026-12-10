@@ -3,7 +3,7 @@
   <h1 align="center">Concentrate</h1>
 </p>
 
-Concentrate is a Linux background service that tracks focused/unfocused time based on the active window, stores activity in SQLite, and serves a local web UI. It integrates with Anytype to load task metadata and uses DBus notifications for reminders and warnings.
+Concentrate is a Linux background service that estimates behavioral states from activity and task context. It learns which distinct state is likely to come next and how long states tend to last. It stores activity in SQLite, serves a local dashboard, loads task context from Anytype API v2, and uses D-Bus for notifications.
 
 <details>
   <summary><strong>Preview</strong></summary>
@@ -17,7 +17,7 @@ Concentrate is a Linux background service that tracks focused/unfocused time bas
 
 ## Features
 
-- Tracks focused vs unfocused time per application window
+- Tracks task alignment and learns behavioral transitions and durations locally
 - Daily activities and recurring tasks with categories
 - Anytype integration for tasks and allowed apps/titles
 - Local web UI served from the binary
@@ -27,13 +27,15 @@ Concentrate is a Linux background service that tracks focused/unfocused time bas
 
 ## Requirements
 
-- Linux with Niri window manager (uses NIRI IPC via NIRI_SOCKET)
+- Linux with Niri or Hyprland on Wayland
 - CMake 3.21+
-- C++20 compiler
+- C++23 compiler
 - pkg-config
 - SQLite3
 - libsecret-1
 - dbus-1
+- wayland-client, wayland-protocols and wayland-scanner
+- Tailwind CSS CLI
 
 ## Build
 
@@ -56,6 +58,18 @@ Optional logging flags:
 - `--logoff` (default)
 
 The server listens by default on http://localhost:7079. Use `--port` to change it.
+
+## Behavior dashboard
+
+Open **Behavior** to view elapsed and typical state durations, the next-distinct-state
+matrix, and conditional predictions over time. The duration settings control
+histogram ranges, minimum observations, and forecast horizons. The SQLite
+migration runs on startup. See the [temporal model documentation](docs/temporal-model.md)
+for the estimates, assumptions, and maintenance controls.
+
+Run the unit and simulated compositor tests with
+`ctest --test-dir build --output-on-failure`. The tests use temporary databases
+and local sockets.
 
 ## Firefox website blocking
 
@@ -105,7 +119,6 @@ All endpoints are served from the same local server.
 
 ## Notes
 
-- Only Niri is currently supported for focused window detection.
 - The service must run in a user session with DBus access to send notifications.
 
 ## Academic Articles
@@ -116,5 +129,4 @@ All endpoints are served from the same local server.
 
 ## TODO
 
-- [ ] Search about WS implementation
-- [ ] Implement Hyprland, Sway
+- [ ] Implement Sway window detection

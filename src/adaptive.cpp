@@ -31,9 +31,57 @@ ExponentialAverage ReadAverage(const Json &data, const char *name) {
     return {item->value("mean", 0.0), item->value("deviation", 0.0), item->value("samples", 0U)};
 }
 
+DurationEnding Ending(ActivityStatus status) {
+    switch (status) {
+    case ActivityStatus::Disabled: return DurationEnding::Disabled;
+    case ActivityStatus::PrivacyPause: return DurationEnding::PrivacyPause;
+    case ActivityStatus::Suspended: return DurationEnding::Suspend;
+    case ActivityStatus::Locked: return DurationEnding::Locked;
+    case ActivityStatus::IpcUnavailable: return DurationEnding::IpcFailure;
+    case ActivityStatus::NoWindow: return DurationEnding::Missing;
+    default: return DurationEnding::Uncertain;
+    }
+}
+
+double StateReliability(BehaviorState state, const ActivityContext &activity) {
+    // Report the strength of the observed evidence separately from model sample support.
+    if (state == BehaviorState::BREAK || state == BehaviorState::IDLE) return .95;
+    if (!IsPredictiveState(state) || activity.ignored) return 0;
+    if (activity.strongEvidence) return .9;
+    if (state == BehaviorState::EXPLORATION) return activity.relevance < 0 ? .5 : .7;
+    return .75;
+}
+
+Json Value(std::optional<double> number) {
+    return number ? Json(*number) : Json();
+}
+
+Json TemporalJson(const TemporalPrediction &forecast, std::span<const int> minutes) {
+    Json horizons = Json::array();
+    for (const auto &horizon : forecast.horizons) {
+        if (std::ranges::find(minutes, horizon.minutes) == minutes.end()) continue;
+        horizons.push_back({{"minutes", horizon.minutes}, {"remain", Value(horizon.remain)},
+            {"exit", horizon.remain ? Json(1 - *horizon.remain) : Json()},
+            {"direct", horizon.direct ? Json(*horizon.direct) : Json()}});
+    }
+    return {{"state", kBehaviorNames[static_cast<size_t>(forecast.state)]},
+        {"elapsed_seconds", forecast.elapsed}, {"duration_confidence", forecast.durationConfidence},
+        {"conditional_confidence", forecast.conditionalConfidence},
+        {"transition_confidence", forecast.transitionConfidence}, {"state_reliability", forecast.stateReliability},
+        {"effective_at_risk", forecast.atRisk}, {"median_seconds", Value(forecast.median)},
+        {"p10_seconds", Value(forecast.percentile10)}, {"p90_seconds", Value(forecast.percentile90)},
+        {"remaining_median_seconds", Value(forecast.remainingMedian)},
+        {"direct_focus_median_seconds", Value(forecast.directFocusMedian)},
+        {"next_given_elapsed", forecast.nextGivenElapsed ? Json(*forecast.nextGivenElapsed) : Json()},
+        {"unusually_long", forecast.unusuallyLong}, {"effective_context_samples", forecast.contextSamples},
+        {"context_fallback", forecast.contextFallback},
+        {"context", forecast.context.empty() ? "global" : forecast.context}, {"horizons", horizons}};
+}
+
 nlohmann::json PredictionJson(const MarkovPrediction &prediction) {
     return {{"probabilities", prediction.probabilities}, {"confidence", prediction.confidence},
             {"samples", prediction.samples}, {"entropy_bits", prediction.entropy},
+            {"effective_context_samples", prediction.contextSamples}, {"context_fallback", prediction.contextFallback},
             {"next", kBehaviorNames[static_cast<size_t>(prediction.next)]},
             {"context", prediction.context.empty() ? "global" : prediction.context}};
 }
@@ -54,8 +102,9 @@ BehaviorConfig BehaviorConfig::Parse(const nlohmann::json &data, const BehaviorC
     };
     const auto model = data.value("model", nlohmann::json::object());
     const auto notify = data.value("notifications", nlohmann::json::object());
-    if (!model.is_object() || !notify.is_object())
-        throw std::invalid_argument("Model and notification settings must be JSON objects.");
+    const auto timing = data.value("duration", nlohmann::json::object());
+    if (!model.is_object() || !notify.is_object() || !timing.is_object())
+        throw std::invalid_argument("Model, duration and notification settings must be JSON objects.");
     auto &m = result.model;
     m.smoothing = bounded(model, "smoothing", m.smoothing, .01, 20.);
     m.halfLifeDays = bounded(model, "half_life_days", m.halfLifeDays, 0., 365.);
@@ -67,6 +116,28 @@ BehaviorConfig BehaviorConfig::Parse(const nlohmann::json &data, const BehaviorC
     m.project = model.value("project", m.project);
     m.category = model.value("category", m.category);
     m.pomodoro = model.value("pomodoro", m.pomodoro);
+    auto &duration = result.duration;
+    duration.minimumSamples = bounded(timing, "minimum_samples", duration.minimumSamples, 1, 1000);
+    duration.contextMinimumSamples = bounded(timing, "context_minimum_samples",
+                                             duration.contextMinimumSamples, 2, 2000);
+    duration.edgeMinimumSamples = bounded(timing, "edge_minimum_samples", duration.edgeMinimumSamples, 2, 1000);
+    const auto integerList = [&](const char *name, std::vector<int> &target, size_t limit, int upper) {
+        if (!timing.contains(name)) return;
+        const auto &input = timing.at(name);
+        if (!input.is_array() || input.empty() || input.size() > limit ||
+            std::ranges::any_of(input, [&](const auto &item) {
+                return !item.is_number_integer() || item.template get<double>() < 1 ||
+                       item.template get<double>() > upper;
+            }))
+            throw std::invalid_argument(std::string("Invalid duration setting ") + name + ".");
+        target = input.get<std::vector<int>>();
+    };
+    integerList("bins_seconds", duration.binEnds, kMaxDurationBins, 86400);
+    if (std::adjacent_find(duration.binEnds.begin(), duration.binEnds.end(), std::greater_equal<>()) !=
+        duration.binEnds.end()) throw std::invalid_argument("Duration bin bounds must increase.");
+    integerList("horizons_minutes", duration.horizons, 12, 120);
+    std::ranges::sort(duration.horizons);
+    duration.horizons.erase(std::unique(duration.horizons.begin(), duration.horizons.end()), duration.horizons.end());
     auto &n = result.notifications;
     n.enabled = notify.value("enabled", n.enabled);
     n.minimumConfidence = bounded(notify, "confidence", n.minimumConfidence, .1, .99);
@@ -98,6 +169,9 @@ nlohmann::json BehaviorConfig::Json() const {
              {"context_minimum_samples", model.contextMinimumSamples}, {"time_of_day", model.timeOfDay},
              {"weekday", model.weekday}, {"project", model.project}, {"category", model.category},
              {"pomodoro", model.pomodoro}}},
+            {"duration", {{"bins_seconds", duration.binEnds}, {"horizons_minutes", duration.horizons},
+             {"minimum_samples", duration.minimumSamples}, {"context_minimum_samples", duration.contextMinimumSamples},
+             {"edge_minimum_samples", duration.edgeMinimumSamples}}},
             {"notifications", {{"enabled", notifications.enabled}, {"confidence", notifications.minimumConfidence},
              {"distraction_seconds", notifications.distractionSeconds}, {"cooldown_minutes", notifications.cooldownMinutes},
              {"hourly_limit", notifications.hourlyLimit}, {"daily_limit", notifications.dailyLimit}}},
@@ -107,12 +181,20 @@ nlohmann::json BehaviorConfig::Json() const {
             {"store_window_titles", storeWindowTitles}};
 }
 
-AdaptiveMonitor::AdaptiveMonitor(SQLite &db, double now) : m_Db(db), m_Last(now), m_LastFlush(now) {
-    m_Config = BehaviorConfig::Parse(db.BehaviorValue("config"), {});
+AdaptiveMonitor::AdaptiveMonitor(SQLite &db, double now) : m_Db(db), m_LastFlush(now) {
+    auto storedConfig = db.BehaviorValue("config");
+    m_Config = BehaviorConfig::Parse(storedConfig, {});
+    if (storedConfig.is_null() || !storedConfig.contains("duration")) {
+        if (storedConfig.is_null()) storedConfig = m_Config.Json();
+        else storedConfig["duration"] = m_Config.Json().at("duration");
+        db.SetBehaviorValue("config", storedConfig);
+    }
     const auto since = db.BehaviorValue("model_since");
     if (since.is_number()) m_ModelSince = since.get<double>();
     m_Markov.Configure(m_Config.model);
     m_Markov.Load(db.LoadMarkovCounts());
+    m_Durations = SemiMarkovModel(m_Config.model, m_Config.duration);
+    m_Durations.Load(db.LoadDurationCounts());
     Expire(now);
     m_Tracker.Seed(db.RecentBehavior(now));
     const auto stored = db.BehaviorValue("baselines");
@@ -183,18 +265,9 @@ void AdaptiveMonitor::CloseInterval(double now) {
     m_Open.reset();
 }
 
-void AdaptiveMonitor::UpdateStateBaselines(BehaviorState next, ActivityStatus status, double now) {
-    const auto rate = m_Config.baselineRate;
-    if (Worked(next) && !Worked(m_State)) m_FocusedSince = now;
+void AdaptiveMonitor::UpdateSessionBaseline(ActivityStatus status) {
     if (!m_Config.learningEnabled) return;
-    if (Worked(m_State) && !Worked(next) && now > m_FocusedSince) {
-        m_Baselines.focusSeconds.Add(now - m_FocusedSince, rate);
-        m_BaselinesDirty = true;
-    }
-    if (m_State == BehaviorState::DISTRACTION && next != m_State && now > m_StateSince) {
-        m_Baselines.distractionSeconds.Add(now - m_StateSince, rate);
-        m_BaselinesDirty = true;
-    }
+    const auto rate = m_Config.baselineRate;
     if (m_Status == ActivityStatus::Active && status != ActivityStatus::Active &&
         m_Features.sessionSeconds >= 60) {
         m_Baselines.sessionSeconds.Add(m_Features.sessionSeconds, rate);
@@ -207,11 +280,70 @@ void AdaptiveMonitor::UpdateStateBaselines(BehaviorState next, ActivityStatus st
     }
 }
 
+void AdaptiveMonitor::RecordDuration(StateDuration duration) {
+    if (!m_Config.learningEnabled) return;
+    if (duration.Completed()) {
+        if (Worked(duration.state)) {
+            m_Baselines.focusSeconds.Add(duration.seconds, m_Config.baselineRate);
+            m_BaselinesDirty = true;
+        } else if (duration.state == BehaviorState::DISTRACTION) {
+            m_Baselines.distractionSeconds.Add(duration.seconds, m_Config.baselineRate);
+            m_BaselinesDirty = true;
+        }
+        BehaviorTransition transition{duration.state, duration.next, duration.endedAt, duration.context};
+        m_Unusual = m_Markov.Unusual(transition);
+        m_Transitions.push_back({transition, m_Markov.Learn(transition), m_Unusual});
+    } else {
+        m_Unusual = false;
+    }
+    auto updates = m_Durations.Learn(duration);
+    m_DurationUpdates.push_back({std::move(duration), std::move(updates)});
+    m_PredictionDirty = true;
+}
+
+void AdaptiveMonitor::ClearPrediction() {
+    m_Kernel = {};
+    m_Prediction = {};
+    m_Temporal = {};
+    m_PredictionDirty = true;
+}
+
+void AdaptiveMonitor::UpdatePrediction(ObservationTime time) {
+    const auto state = m_Sequence.Current();
+    const auto age = m_Sequence.Elapsed(time.steady);
+    if (!IsPredictiveState(state) || m_Sequence.Pending()) {
+        m_Prediction = {};
+        m_Temporal = {};
+        m_Temporal.state = state;
+        m_Temporal.elapsed = age;
+        return;
+    }
+    if (m_PredictionDirty || state != m_Kernel.state || time.wall < m_KernelAt ||
+        time.wall - m_KernelAt >= 60) {
+        const auto &context = m_Sequence.Context();
+        m_Kernel = m_Durations.Kernel(state, context, m_Markov.Predict(state, context, time.wall), time.wall, age);
+        m_PredictionDirty = false;
+        m_KernelAt = time.wall;
+    }
+    m_Prediction = m_Kernel.embedded;
+    std::array<int, 14> horizons{};
+    const auto &configured = m_Config.duration.horizons;
+    auto end = std::ranges::copy(configured, horizons.begin()).out;
+    for (const int tactical : {5, 10}) {
+        if (std::ranges::find(configured, tactical) == configured.end()) *end++ = tactical;
+    }
+    m_Temporal = m_Durations.Predict(m_Kernel, age, StateReliability(state, m_Activity),
+                                     std::span<const int>(horizons.begin(), end));
+}
+
 std::optional<Intervention> AdaptiveMonitor::Observe(const ActivityContext &activity,
                                                      ActivityStatus status, PomodoroPhase pomodoro,
-                                                     double now) {
-    if (now < m_Last) Boundary(m_Last);
-    m_Last = now;
+                                                     ObservationTime time) {
+    const double now = time.wall;
+    if (m_Last && (time.steady < m_Last->steady || now < m_Last->wall ||
+        std::abs((time.steady - m_Last->steady) - (now - m_Last->wall)) > 2))
+        Boundary(*m_Last, DurationEnding::ClockChange);
+    m_Last = time;
     const bool unavailable = IsSequenceBoundary(status) || activity.ignored;
     if (unavailable) m_Tracker.Boundary(now);
     else m_Tracker.Observe(activity, status, pomodoro, now);
@@ -225,8 +357,7 @@ std::optional<Intervention> AdaptiveMonitor::Observe(const ActivityContext &acti
         m_BaselinesDirty = true;
     }
     const auto state = BehaviorTracker::Infer(activity, features, status);
-    const bool finishedDeepWork = m_State == BehaviorState::DEEP_WORK && state == BehaviorState::BREAK;
-    UpdateStateBaselines(state, status, now);
+    UpdateSessionBaseline(status);
     if (m_State != state || status != m_Status) m_StateSince = now;
     m_State = state;
     m_Status = status;
@@ -234,17 +365,12 @@ std::optional<Intervention> AdaptiveMonitor::Observe(const ActivityContext &acti
     m_Features = std::move(features);
     m_Context = Context(m_Activity, pomodoro, now);
 
-    if (unavailable) {
-        m_Sequence.Boundary();
-        m_Unusual = false;
-    } else if (m_Config.learningEnabled) {
-        if (const auto transition = m_Sequence.Observe(state, m_Context, now)) {
-            m_Unusual = m_Markov.Unusual(*transition);
-            m_Transitions.push_back({*transition, m_Markov.Learn(*transition), m_Unusual});
-        } else if (state == BehaviorState::UNKNOWN) {
-            m_Unusual = false;
-        }
-    }
+    auto duration = unavailable ? m_Sequence.Boundary(time, Ending(status)) :
+                                   m_Sequence.Observe(state, m_Context, time);
+    const bool finishedDeepWork = duration && duration->state == BehaviorState::DEEP_WORK &&
+                                   duration->next == BehaviorState::BREAK;
+    if (duration) RecordDuration(std::move(*duration));
+    if (unavailable || state == BehaviorState::UNKNOWN) m_Unusual = false;
 
     const bool record = m_Config.learningEnabled && !unavailable;
     if (m_Open && (!record || m_Open->state != state || m_Open->activity != activity ||
@@ -253,22 +379,27 @@ std::optional<Intervention> AdaptiveMonitor::Observe(const ActivityContext &acti
         m_Open = BehaviorInterval{now, now, state, activity, pomodoro};
         m_BaselineThrough = now;
     }
-    m_Prediction = m_Markov.Predict(state, m_Context, now);
+    UpdatePrediction(time);
     ObserveOutcomes(activity, status, now);
-    if (now - m_LastFlush >= 30 || m_Intervals.size() >= 32) Flush(now, now - m_LastFlush >= 60);
-    if (unavailable || (now < m_NextDecision && !finishedDeepWork)) return std::nullopt;
+    if (now - m_LastFlush >= 30 || m_Intervals.size() >= 32 || m_DurationUpdates.size() >= 32)
+        Flush(now, now - m_LastFlush >= 60);
+    if (unavailable || m_Sequence.Pending() || state == BehaviorState::DEEP_WORK ||
+        !IsPredictiveState(m_Sequence.Current()) || (now < m_NextDecision && !finishedDeepWork))
+        return std::nullopt;
 
-    auto decision = m_Decision.Decide(now, status, state, now - m_StateSince, activity, m_Features,
-                                     m_Baselines, m_Prediction, finishedDeepWork);
+    auto decision = m_Decision.Decide(now, status, m_Sequence.Current(), m_Temporal.elapsed,
+                                     activity, m_Features, m_Baselines, m_Temporal, finishedDeepWork);
     if (decision) m_NextDecision = now + 30;
     return decision;
 }
 
-void AdaptiveMonitor::Boundary(double now) {
-    UpdateStateBaselines(BehaviorState::UNKNOWN, ActivityStatus::IpcUnavailable, now);
+void AdaptiveMonitor::Boundary(ObservationTime time, DurationEnding ending) {
+    const auto now = time.wall;
+    UpdateSessionBaseline(ActivityStatus::IpcUnavailable);
     CloseInterval(now);
     m_Tracker.Boundary(now);
-    m_Sequence.Boundary();
+    if (auto duration = m_Sequence.Boundary(time, ending)) RecordDuration(std::move(*duration));
+    m_Last.reset();
     ObserveOutcomes({}, ActivityStatus::IpcUnavailable, now);
     m_State = BehaviorState::UNKNOWN;
     m_Status = ActivityStatus::IpcUnavailable;
@@ -276,7 +407,7 @@ void AdaptiveMonitor::Boundary(double now) {
     m_Unusual = false;
     m_Activity = {};
     m_Features = {};
-    m_Prediction = {};
+    ClearPrediction();
     Flush(now);
 }
 
@@ -286,10 +417,12 @@ void AdaptiveMonitor::Flush(double now, bool checkpoint) {
         m_Open->end = now;
         m_Intervals.push_back(*m_Open);
     }
-    if (m_Intervals.empty() && m_Transitions.empty() && !m_BaselinesDirty) return;
-    m_Db.SaveBehavior(m_Intervals, m_Transitions, m_BaselinesDirty ? BaselinesJson() : Json());
+    if (m_Intervals.empty() && m_Transitions.empty() && m_DurationUpdates.empty() && !m_BaselinesDirty) return;
+    m_Db.SaveBehavior(m_Intervals, m_Transitions, m_DurationUpdates,
+                      m_BaselinesDirty ? BaselinesJson() : Json());
     m_Intervals.clear();
     m_Transitions.clear();
+    m_DurationUpdates.clear();
     m_BaselinesDirty = false;
     m_LastFlush = now;
     ++m_HistoryVersion;
@@ -298,27 +431,41 @@ void AdaptiveMonitor::Flush(double now, bool checkpoint) {
 void AdaptiveMonitor::Rebuild(double since, const BehaviorConfig &config,
                                const nlohmann::json &saveConfig, std::optional<double> watermark) {
     MarkovChain rebuilt(config.model);
-    for (const auto &event : m_Db.LoadBehaviorTransitions(since)) rebuilt.Learn(event);
-    m_Db.ReplaceMarkovCounts(rebuilt.Counts(), saveConfig, watermark);
+    SemiMarkovModel durations(config.model, config.duration);
+    m_Db.ReplayBehaviorTransitions(since, [&](const auto &event) { rebuilt.Learn(event); });
+    m_Db.ReplayStateDurations(since, [&](const auto &event) { durations.Learn(event); });
+    m_Db.ReplaceModels(rebuilt.Counts(), durations.Counts(), saveConfig, watermark);
     m_Markov = std::move(rebuilt);
-    m_Sequence.Boundary();
+    m_Durations = std::move(durations);
+    ClearPrediction();
 }
 
-void AdaptiveMonitor::ApplyConfig(const BehaviorConfig &config, double now) {
+void AdaptiveMonitor::RebuildDurations(double since) {
+    SemiMarkovModel durations(m_Config.model, m_Config.duration);
+    m_Db.ReplayStateDurations(since, [&](const auto &event) { durations.Learn(event); });
+    m_Db.ReplaceDurationModel(durations.Counts());
+    m_Durations = std::move(durations);
+    ClearPrediction();
+}
+
+void AdaptiveMonitor::ApplyConfig(const BehaviorConfig &config, ObservationTime time) {
+    const auto now = time.wall;
+    if (config.learningEnabled != m_Config.learningEnabled) Boundary(time, DurationEnding::SettingsChange);
     Flush(now, true);
-    const auto oldModel = m_Config.Json().at("model");
     const auto newConfig = config.Json();
     const auto cutoff = now - config.retentionDays * daySeconds;
-    if (oldModel != newConfig.at("model") || config.retentionDays != m_Config.retentionDays) {
+    const bool retentionChanged = config.retentionDays != m_Config.retentionDays;
+    if (m_Config.Json().at("model") != newConfig.at("model") ||
+        m_Config.duration.binEnds != config.duration.binEnds || retentionChanged) {
         m_Db.PruneBehavior(cutoff);
         Rebuild(std::max(cutoff, m_ModelSince), config, newConfig);
     } else {
         m_Db.SetBehaviorValue("config", newConfig);
+        m_Durations.ConfigureThresholds(config.duration);
+        ClearPrediction();
     }
-    if (config.learningEnabled != m_Config.learningEnabled) Boundary(now);
-    const bool rebuildFeedback = config.retentionDays != m_Config.retentionDays;
     m_Config = config;
-    if (rebuildFeedback) LoadDecisions(now);
+    if (retentionChanged) LoadDecisions(now);
     else m_Decision.Configure(config.notifications);
     ++m_HistoryVersion;
 }
@@ -327,12 +474,14 @@ void AdaptiveMonitor::Maintain(std::string_view operation, double now) {
     if (operation == "delete") {
         m_Db.ClearLearnedBehavior();
         m_Tracker = {};
-        m_Sequence.Boundary();
+        m_Sequence = StateSequence{};
         m_Markov.Reset();
+        m_Durations.Load({});
         m_Decision = DecisionEngine(m_Config.notifications);
         m_Baselines = {};
         m_Intervals.clear();
         m_Transitions.clear();
+        m_DurationUpdates.clear();
         m_Outcomes.clear();
         m_Open.reset();
         m_ModelSince = 0;
@@ -341,17 +490,18 @@ void AdaptiveMonitor::Maintain(std::string_view operation, double now) {
         m_Features = {};
         m_State = BehaviorState::UNKNOWN;
         m_StateSince = now;
-        m_FocusedSince = 0;
         m_NextDecision = 0;
-        m_Prediction = {};
+        ClearPrediction();
         m_Unusual = false;
     } else {
         Flush(now, true);
         if (operation == "reset") {
-            m_Db.ReplaceMarkovCounts({}, nullptr, now);
+            m_Db.ReplaceModels({}, {}, nullptr, now);
             m_ModelSince = now;
             m_Markov.Reset();
-            m_Sequence.Boundary();
+            m_Durations.Load({});
+            m_Sequence = StateSequence{};
+            ClearPrediction();
         } else if (operation == "retrain") {
             Rebuild(now - m_Config.retentionDays * daySeconds, m_Config, nullptr, 0);
             m_ModelSince = 0;
@@ -366,8 +516,14 @@ void AdaptiveMonitor::Expire(double now) {
     if (now - m_LastPrune < daySeconds) return;
     Flush(now, false);
     const auto cutoff = now - m_Config.retentionDays * daySeconds;
-    if (m_Db.PruneBehavior(cutoff) || m_Db.BehaviorValue("model_dirty") == true)
-        Rebuild(std::max(cutoff, m_ModelSince), m_Config, nullptr);
+    const auto start = std::max(cutoff, m_ModelSince);
+    if (m_Db.PruneBehavior(cutoff) || m_Db.BehaviorValue("model_dirty") == true) {
+        Rebuild(start, m_Config, nullptr);
+        ++m_HistoryVersion;
+    } else if (m_Db.BehaviorValue("duration_dirty") == true) {
+        RebuildDurations(start);
+        ++m_HistoryVersion;
+    }
     if (m_LastPrune > 0) LoadDecisions(now);
     m_LastPrune = now;
 }
@@ -445,15 +601,75 @@ nlohmann::json AdaptiveMonitor::Snapshot() const {
             {"category", m_Activity.category}, {"subject", m_Activity.subject},
             {"evidence", m_Activity.evidence},
             {"alignment", m_Activity.relevance >= 0 ? Json(m_Activity.relevance) : Json()},
-            {"prediction", PredictionJson(m_Prediction)}, {"unusual_transition", m_Unusual},
+            {"prediction", PredictionJson(m_Prediction)},
+            {"confirmed_state", kBehaviorNames[static_cast<size_t>(m_Sequence.Current())]},
+            {"state_pending", m_Sequence.Pending()}, {"temporal", TemporalJson(m_Temporal, m_Config.duration.horizons)},
+            {"unusual_transition", m_Unusual},
             {"unusual_switching", unusualSwitching}, {"unusual_session_duration", unusualDuration},
             {"historical_focus_ratio", ratio}, {"windows", windows}};
 }
 
-nlohmann::json AdaptiveMonitor::Model(unsigned steps, double now) const {
-    Json matrix = Json::array();
-    for (const auto &row : m_Markov.Matrix(m_Context, now)) matrix.push_back(PredictionJson(row));
-    return {{"states", kBehaviorNames}, {"matrix", matrix}, {"steps", steps},
-            {"forecast", PredictionJson(m_Markov.Predict(m_State, m_Context, now, steps))},
-            {"baselines", BaselinesJson()}};
+nlohmann::json AdaptiveMonitor::Model(unsigned steps, double now, std::optional<BehaviorState> durationState,
+                                     bool includeOccupancy) const {
+    const auto state = m_Sequence.Current();
+    const auto &context = IsPredictiveState(state) ? m_Sequence.Context() : m_Context;
+    const auto selected = durationState && IsPredictiveState(*durationState)
+        ? *durationState : (IsPredictiveState(state) ? state : BehaviorState::FOCUSED_WORK);
+    const auto rows = m_Markov.Matrix(context, now);
+    Json matrix = Json::array(), names = Json::array();
+    for (size_t i = 0; i < rows.size(); ++i) {
+        names.push_back(kBehaviorNames[i]);
+        matrix.push_back(PredictionJson(rows[i]));
+    }
+
+    const auto kernel = m_Durations.Kernel(selected, context, rows[static_cast<size_t>(selected)], now);
+    const auto baseline = m_Durations.Predict(kernel, 0, 0, {});
+    const auto &edges = m_Config.duration.binEnds;
+    Json histogram = Json::array(), survival = Json::array({{{"seconds", 0}, {"survival", 1}}});
+    for (size_t i = 0; i <= edges.size(); ++i) {
+        const auto &bucket = kernel.histogram[i];
+        histogram.push_back({{"upper_seconds", i < edges.size() ? Json(edges[i]) : Json()},
+            {"completed", bucket.completed}, {"censored", bucket.censored},
+            {"effective_completed", bucket.effectiveCompleted}, {"effective_censored", bucket.effectiveCensored}});
+        if (i < edges.size() && i < kernel.duration.supportedBins)
+            survival.push_back({{"seconds", edges[i]}, {"survival", 1 - kernel.duration.cdf[i]}});
+    }
+    if (kernel.duration.supportedBins == 0) survival.clear();
+    Json profile = {{"state", kBehaviorNames[static_cast<size_t>(selected)]},
+        {"completed", kernel.totals.completed}, {"censored", kernel.totals.censored},
+        {"effective_completed", kernel.totals.effectiveCompleted}, {"effective_censored", kernel.totals.effectiveCensored},
+        {"completed_mean_seconds", Value(kernel.completedMean)},
+        {"completed_variance_seconds2", Value(kernel.completedVariance)},
+        {"mean_kind", "completed_observations"}, {"histogram", histogram}, {"survival", survival},
+        {"median_seconds", Value(baseline.median)}, {"p10_seconds", Value(baseline.percentile10)},
+        {"p90_seconds", Value(baseline.percentile90)},
+        {"direct_focus_median_seconds", Value(baseline.directFocusMedian)},
+        {"context", kernel.context.empty() ? "global" : kernel.context},
+        {"effective_context_samples", kernel.contextSamples}, {"context_fallback", kernel.contextFallback},
+        {"edge_contexts", Json::array()}};
+    for (size_t i = 0; i < kPredictiveStates; ++i) {
+        if (!IsAdmissible(selected, static_cast<BehaviorState>(i)) || kernel.conditional[i].supportedBins == 0) {
+            profile["edge_contexts"].push_back(nullptr);
+        } else {
+            profile["edge_contexts"].push_back({{"context", kernel.conditionalContext[i].empty() ?
+                "global" : kernel.conditionalContext[i]}, {"transition_specific", kernel.edgeSpecific[i]}});
+        }
+    }
+
+    Json occupancy = Json::array();
+    if (includeOccupancy && IsPredictiveState(state) && !m_Sequence.Pending() && m_Last) {
+        const auto age = m_Sequence.Elapsed(m_Last->steady);
+        const auto current = m_Durations.Kernel(state, context, rows[static_cast<size_t>(state)], now, age);
+        std::array<DurationKernel, kPredictiveStates> timing;
+        for (size_t i = 0; i < timing.size(); ++i)
+            timing[i] = m_Durations.Kernel(static_cast<BehaviorState>(i), context, rows[i], now);
+        for (const auto &estimate : m_Durations.Occupancy(current, age, timing, m_Config.duration.horizons))
+            occupancy.push_back({{"minutes", estimate.minutes}, {"probabilities", estimate.probabilities},
+                                 {"unresolved", estimate.unresolved}});
+    }
+    return {{"states", names}, {"matrix", matrix}, {"steps", steps},
+            {"forecast", PredictionJson(m_Markov.Predict(m_Sequence.Pending() ? BehaviorState::UNKNOWN : state,
+                                                        context, now, steps))},
+            {"temporal", TemporalJson(m_Temporal, m_Config.duration.horizons)},
+            {"duration_profile", profile}, {"occupancy", occupancy}, {"baselines", BaselinesJson()}};
 }

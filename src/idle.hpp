@@ -9,6 +9,8 @@
 struct ext_idle_notifier_v1;
 struct ext_idle_notification_v1;
 
+enum class IdleBoundary { None, SourceLost, Lock, Suspend };
+
 class IdleMonitor {
   public:
     explicit IdleMonitor(unsigned timeoutSeconds);
@@ -18,7 +20,7 @@ class IdleMonitor {
     bool Inactive() const;
     bool Locked() const { return m_Locked; }
     bool Suspended() const { return m_Suspended; }
-    bool TakeBoundary();
+    IdleBoundary TakeBoundary();
     bool WaylandAvailable() const { return m_Notified != nullptr; }
     bool LockAvailable() const { return !m_SessionPath.empty(); }
 
@@ -53,6 +55,6 @@ class IdleMonitor {
     bool m_LogindIdle = false;
     bool m_Locked = false;
     bool m_Suspended = false;
-    bool m_Boundary = false;
+    IdleBoundary m_Boundary = IdleBoundary::None;
     double m_ClockOffset = 0;
 };

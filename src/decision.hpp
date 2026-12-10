@@ -6,7 +6,7 @@
 #include <string_view>
 #include <unordered_map>
 
-#include "markov.hpp"
+#include "semimarkov.hpp"
 
 enum class InterventionKind { ReturnToTask, ProjectSwitching, TakeBreak, StartFocus, ReviseTask, RecognizeFocus };
 enum class FeedbackAction { Helpful, NotHelpful, Intentional, RemindLater, Belongs, Ignore };
@@ -47,7 +47,7 @@ class DecisionEngine {
     std::optional<Intervention> Decide(double now, ActivityStatus status, BehaviorState state,
                                        double stateSeconds, const ActivityContext &activity,
                                        const BehaviorFeatures &features, const BehaviorBaselines &baselines,
-                                       const MarkovPrediction &prediction, bool finishedDeepWork) const;
+                                       const TemporalPrediction &prediction, bool finishedDeepWork) const;
     void Delivered(const Intervention &intervention);
     void Feedback(const FeedbackRecord &feedback);
     ActivityFeedback ActivityRule(const std::string &key) const;

@@ -58,9 +58,8 @@ std::vector<std::string> RuleStrings(const Json &row, const char *key) {
 }
 }
 
-Concentrate::Concentrate(unsigned port, unsigned ping, LogLevel logLevel,
-                         std::unique_ptr<LocalActivityInference> localInference)
-    : m_Port(port), m_Ping(ping), m_LocalInference(std::move(localInference)) {
+Concentrate::Concentrate(unsigned port, unsigned ping, LogLevel logLevel)
+    : m_Port(port), m_Ping(ping) {
     spdlog::set_level(logLevel == LOG_DEBUG ? spdlog::level::debug :
                       logLevel == LOG_INFO ? spdlog::level::info : spdlog::level::off);
     dbus_threads_init_default();
@@ -140,6 +139,10 @@ double Concentrate::ToUnixTime(Time now) const {
     return m_EpochOffset + std::chrono::duration<double>(now.time_since_epoch()).count();
 }
 
+ObservationTime Concentrate::BehaviorTime(Time now) const {
+    return {std::chrono::duration<double>(now.time_since_epoch()).count(), ToUnixTime(now)};
+}
+
 void Concentrate::WakeScheduler() {
     const std::uint64_t wake = 1;
     if (m_WakeFd >= 0) (void)write(m_WakeFd, &wake, sizeof(wake));
@@ -174,6 +177,10 @@ bool Concentrate::SetMonitoring(MonitoringMode mode, bool explicitPrivacy, bool 
     if (previous == mode) return true;
     m_SQLite->SetBehaviorValue("monitoring_mode", ModeName(mode));
     m_Mode.store(mode);
+    if (previous == MonitoringMode::On && mode != MonitoringMode::On) {
+        m_MonitoringStoppedAt = Clock::now();
+        m_LastPauseMode = mode;
+    }
     if (mode == MonitoringMode::Off) m_DisabledSince = Clock::now();
     ++m_MonitoringGeneration;
     if (mode != MonitoringMode::On) {
@@ -181,8 +188,6 @@ bool Concentrate::SetMonitoring(MonitoringMode mode, bool explicitPrivacy, bool 
         m_BrowserHint = {};
         m_EditorHint = {};
         m_Fw = {};
-        m_LocalJob.reset();
-        m_LocalResult = {};
     }
     InputChanged();
     return true;
@@ -240,18 +245,29 @@ void Concentrate::RunMainLoop() {
 
         const auto monitoring = m_MonitoringGeneration.load();
         const bool modeChanged = seenMonitoring != monitoring;
-        const bool sessionGap = m_Idle->TakeBoundary();
+        const auto idleBoundary = m_Idle->TakeBoundary();
+        const bool sessionGap = idleBoundary != IdleBoundary::None;
         const bool ipcGap = m_IpcBoundary.exchange(false);
         const auto realTime = WallTime();
         const bool clockGap = std::abs(ToUnixTime(now) - realTime) > 2;
         const bool boundary = modeChanged || sessionGap || ipcGap || clockGap;
         if (boundary) {
-            const auto end = clockGap || ipcGap ? lastTick : now;
+            auto end = lastTick;
+            auto ending = DurationEnding::IpcFailure;
+            if (clockGap) ending = DurationEnding::ClockChange;
+            if (idleBoundary == IdleBoundary::Suspend) ending = DurationEnding::Suspend;
+            if (idleBoundary == IdleBoundary::Lock) ending = DurationEnding::Locked;
+            if (modeChanged && !sessionGap && !clockGap && !ipcGap) {
+                std::lock_guard lock(m_ControlMutex);
+                end = std::clamp(m_MonitoringStoppedAt, lastTick, now);
+                ending = m_LastPauseMode == MonitoringMode::PrivacyPause
+                    ? DurationEnding::PrivacyPause : DurationEnding::Disabled;
+            }
             CloseFocusInterval(end);
             UpdateMonitoringInterval(end, std::nullopt);
             {
                 std::lock_guard lock(m_BehaviorMutex);
-                m_Adaptive->Boundary(ToUnixTime(end));
+                m_Adaptive->Boundary(BehaviorTime(end), ending);
             }
             m_EpochOffset = realTime - std::chrono::duration<double>(now.time_since_epoch()).count();
             m_RawWindow = {};
@@ -361,25 +377,6 @@ void Concentrate::RunMainLoop() {
                     activity = ContextAnalyzer::Classify(observed, subject, project, task, *recurring,
                                                           m_Adaptive->ActivityRule(key),
                                                           &previousActivity);
-                    if (m_LocalInference && status == ActivityStatus::Active && !activity.ignored &&
-                        !task.title.empty() && activity.relevance < .6 &&
-                        !activity.strongEvidence) {
-                        std::lock_guard inputs(m_GlobalMutex);
-                        const bool haveResult = m_LocalResult.key == key &&
-                            m_LocalResult.monitoring == monitoring && m_LocalResult.task == m_TaskRequest;
-                        if (haveResult && m_LocalResult.relevance >= .85) {
-                            activity.relevance = .72;
-                            activity.category = task.category;
-                            activity.project = task.project.empty() ? task.title : task.project;
-                            activity.evidence = "local semantic match";
-                        } else if (!haveResult && now >= m_NextLocalRequest) {
-                            m_NextLocalRequest = now + 30s;
-                            m_LocalJob = LocalJob{key, {observed.app_id, observed.title.substr(0, 512),
-                                task.title.substr(0, 512), task.description.substr(0, 1024)},
-                                monitoring, m_TaskRequest};
-                            m_TaskWork.notify_one();
-                        }
-                    }
                     if (status == ActivityStatus::Active || activity.passive) {
                         measured = std::move(observed);
                         if (!subject.empty()) measured.app_id = subject;
@@ -394,7 +391,7 @@ void Concentrate::RunMainLoop() {
                     activity.taskCategory = planned->category;
                 }
             }
-            intervention = m_Adaptive->Observe(activity, status, pomodoro, observedAt);
+            intervention = m_Adaptive->Observe(activity, status, pomodoro, BehaviorTime(now));
             state = m_Adaptive->State();
             nextBehavior = now + (IsSequenceBoundary(status) ? 30s : behaviorSampleEvery);
             if (state != BehaviorState::UNKNOWN && state != previousState)
@@ -456,7 +453,7 @@ void Concentrate::RunMainLoop() {
     CloseFocusInterval(now);
     UpdateMonitoringInterval(now, std::nullopt);
     std::lock_guard lock(m_BehaviorMutex);
-    m_Adaptive->Boundary(ToUnixTime(now));
+    m_Adaptive->Boundary(BehaviorTime(now), DurationEnding::Shutdown);
 }
 
 void Concentrate::UpdateFocusInterval(Time now, FocusState state, const FocusedWindow &window) {
@@ -712,11 +709,10 @@ void Concentrate::RunTaskWorker(std::stop_token stop) {
         std::string id;
         std::uint64_t request;
         bool weather, refresh;
-        std::optional<LocalJob> local;
         {
             std::unique_lock lock(m_GlobalMutex);
             m_TaskWork.wait_until(lock, stop, retryAt, [&] {
-                return handled != m_TaskRequest || m_WeatherRequested || m_LocalJob.has_value();
+                return handled != m_TaskRequest || m_WeatherRequested;
             });
             if (stop.stop_requested()) return;
             request = m_TaskRequest;
@@ -724,7 +720,6 @@ void Concentrate::RunTaskWorker(std::stop_token stop) {
             if (handled != request) retryDelay = 30s;
             handled = request;
             weather = std::exchange(m_WeatherRequested, false);
-            local = std::exchange(m_LocalJob, std::nullopt);
             id = m_TaskId;
         }
         if (refresh) retryAt = Time::max();
@@ -784,22 +779,6 @@ void Concentrate::RunTaskWorker(std::stop_token stop) {
             } catch (const std::exception &error) {
                 spdlog::warn("Could not refresh task context: {}", error.what());
                 retryAt = Clock::now() + retryDelay;
-            }
-        }
-        if (local && !stop.stop_requested() && m_Mode.load() == MonitoringMode::On &&
-            m_MonitoringGeneration.load() == local->monitoring) {
-            const auto deadline = Clock::now() + 4s;
-            double relevance = -1;
-            try {
-                relevance = m_LocalInference->Relevance(local->request, deadline, stop).value_or(-1);
-            } catch (const std::exception &) {
-                // Inference is optional and may be unavailable.
-            }
-            if (Clock::now() > deadline || !std::isfinite(relevance) || relevance > 1) relevance = -1;
-            std::lock_guard lock(m_GlobalMutex);
-            if (m_TaskRequest == local->task && m_MonitoringGeneration.load() == local->monitoring) {
-                m_LocalResult = {local->key, local->monitoring, local->task, relevance};
-                if (relevance >= .85) InputChanged();
             }
         }
         if (weather && !stop.stop_requested()) {

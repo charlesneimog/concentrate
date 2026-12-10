@@ -61,6 +61,7 @@ add_library(concentrate_core STATIC
     src/behavior.cpp
     src/behavior_store.cpp
     src/markov.cpp
+    src/semimarkov.cpp
     src/decision.cpp
     src/adaptive.cpp
     src/idle.cpp
@@ -147,7 +148,7 @@ target_compile_definitions(concentrate PRIVATE CONCENTRATE_VERSION="v${PROJECT_V
 
 include(CTest)
 if(BUILD_TESTING)
-    add_executable(concentrate-tests tests/behavior_test.cpp tests/anytype_test.cpp)
+    add_executable(concentrate-tests tests/behavior_test.cpp tests/anytype_test.cpp tests/semimarkov_test.cpp)
     target_link_libraries(concentrate-tests PRIVATE concentrate_core)
     add_test(NAME concentrate-unit COMMAND concentrate-tests)
     find_package(Python3 COMPONENTS Interpreter)

@@ -16,7 +16,6 @@
 #include "hydration.hpp"
 #include "idle.hpp"
 #include "live_updates.hpp"
-#include "local_inference.hpp"
 #include "notification.hpp"
 #include "secrets.hpp"
 #include "tray.hpp"
@@ -26,8 +25,7 @@ enum class MonitoringMode { On, Off, PrivacyPause };
 
 class Concentrate {
   public:
-    Concentrate(unsigned port, unsigned ping, LogLevel logLevel,
-                std::unique_ptr<LocalActivityInference> localInference = {});
+    Concentrate(unsigned port, unsigned ping, LogLevel logLevel);
     ~Concentrate();
     int Run();
 
@@ -60,6 +58,7 @@ class Concentrate {
     void UpdateMonitoringInterval(Time now, std::optional<MonitoringState> state);
     void UpdateHydration(Time now);
     double ToUnixTime(Time now) const;
+    ObservationTime BehaviorTime(Time now) const;
 
     const unsigned m_Port;
     const unsigned m_Ping;
@@ -118,28 +117,14 @@ class Concentrate {
     std::condition_variable_any m_TaskWork;
     std::uint64_t m_TaskRequest = 1;
     bool m_WeatherRequested = false;
-    struct LocalJob {
-        std::string key;
-        LocalActivityRequest request;
-        std::uint64_t monitoring;
-        std::uint64_t task;
-    };
-    struct LocalResult {
-        std::string key;
-        std::uint64_t monitoring = 0;
-        std::uint64_t task = 0;
-        double relevance = -1;
-    };
-    std::unique_ptr<LocalActivityInference> m_LocalInference;
-    std::optional<LocalJob> m_LocalJob;
-    LocalResult m_LocalResult;
-    Time m_NextLocalRequest{};
     std::jthread m_TaskWorker;
 
     std::mutex m_ControlMutex;
     std::atomic<MonitoringMode> m_Mode{MonitoringMode::On};
     std::atomic<std::uint64_t> m_MonitoringGeneration{0};
     Time m_DisabledSince{};
+    Time m_MonitoringStoppedAt{};
+    MonitoringMode m_LastPauseMode = MonitoringMode::Off;
     bool m_Shutdown = false;
 
     std::mutex m_ApiCacheMutex;

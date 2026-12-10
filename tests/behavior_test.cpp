@@ -14,6 +14,7 @@ using B = BehaviorState;
 using A = ActivityStatus;
 
 void TestAnytype();
+void TestSemiMarkov();
 
 void Check(bool condition, const char *message) {
     if (!condition) throw std::runtime_error(message);
@@ -34,14 +35,14 @@ void Markov() {
     ModelContext writing{1, 2, "Article", "Research", false};
     const auto cold = model.Predict(B::FOCUSED_WORK, development, 100);
     Near(cold.confidence, 0, "cold start confidence");
-    Near(cold.probabilities[3], 1.0 / 8, "cold start Laplace probability");
+    Near(cold.probabilities[3], 1.0 / 6, "cold start Laplace probability");
     Check(cold.next == B::UNKNOWN, "cold start recommendation");
 
     for (int i = 0; i < 2; ++i) model.Learn({B::FOCUSED_WORK, B::BREAK, 100, development});
     auto prediction = model.Predict(B::FOCUSED_WORK, development, 100);
     Check(prediction.context.empty() && prediction.next == B::BREAK, "sparse context falls back");
-    Near(prediction.probabilities[5], 3.0 / 10, "observed probability uses Laplace smoothing");
-    Near(prediction.probabilities[4], 1.0 / 10, "unseen probability uses Laplace smoothing");
+    Near(prediction.probabilities[5], 3.0 / 8, "observed probability uses Laplace smoothing");
+    Near(prediction.probabilities[4], 1.0 / 8, "unseen probability uses Laplace smoothing");
     Near(std::accumulate(prediction.probabilities.begin(), prediction.probabilities.end(), 0.0),
          1, "rows normalize");
     for (int i = 0; i < 2; ++i) model.Learn({B::FOCUSED_WORK, B::DEEP_WORK, 100, development});
@@ -56,7 +57,7 @@ void Markov() {
     const auto matrix = model.Matrix(development, 100);
     const auto two = model.Predict(B::FOCUSED_WORK, development, 100, 2);
     double calculated = 0;
-    for (size_t i = 0; i < kBehaviorStates; ++i) calculated += dev.probabilities[i] * matrix[i].probabilities[4];
+    for (size_t i = 0; i < kPredictiveStates; ++i) calculated += dev.probabilities[i] * matrix[i].probabilities[4];
     Near(two.probabilities[4], calculated, "two-step probabilities use matrix multiplication");
     Check(two.confidence <= dev.confidence && two.entropy > 0, "forecast uncertainty");
     Check(model.Learn({B::UNKNOWN,B::FOCUSED_WORK,100,{}}).empty(), "skip unknown source");
@@ -70,23 +71,8 @@ void Markov() {
 }
 
 void SequencesAndIdle() {
-    StateSequence seq(5);
-    Check(!seq.Observe(B::FOCUSED_WORK, {}, 0), "initial dwell");
-    Check(!seq.Observe(B::FOCUSED_WORK, {}, 5), "initial state, no transition");
-    Check(!seq.Observe(B::EXPLORATION, {}, 10), "brief excursion");
-    Check(!seq.Observe(B::FOCUSED_WORK, {}, 12), "discard brief switch");
-    Check(!seq.Observe(B::DISTRACTION, {}, 15), "candidate state");
-    const auto transition = seq.Observe(B::DISTRACTION, {}, 20);
-    Check(transition && transition->from == B::FOCUSED_WORK && transition->to == B::DISTRACTION,
-        "observe settled transition");
-    seq.Observe(B::UNKNOWN, {}, 23);
-    Check(!seq.Observe(B::BREAK, {}, 30) && !seq.Observe(B::BREAK, {}, 35), "unknown breaks sequence");
-    for (const auto gap : {A::Disabled,A::PrivacyPause,A::Locked,A::Suspended,A::NoWindow,A::IpcUnavailable}) {
+    for (const auto gap : {A::Disabled,A::PrivacyPause,A::Locked,A::Suspended,A::NoWindow,A::IpcUnavailable})
         Check(IsSequenceBoundary(gap), "missing or paused activity is a boundary");
-        seq.Boundary();
-        Check(!seq.Observe(B::DEEP_WORK, {}, 50) && !seq.Observe(B::DEEP_WORK, {}, 55),
-              "gap cannot learn a resume edge");
-    }
     FocusedWindow empty;
     Check(ResolveActivityStatus(false,true,false,false,false,false,empty) == A::IpcUnavailable, "IPC failure");
     empty.status = WindowStatus::NoWindow;
@@ -152,6 +138,12 @@ void ClassificationAndFeatures() {
     Check(avg.Unusual(25, 10) && !avg.Unusual(13, 10), "adaptive anomaly baseline");
 }
 
+size_t CountTransitions(SQLite &db) {
+    size_t result = 0;
+    db.ReplayBehaviorTransitions(0, [&](const auto &) { ++result; });
+    return result;
+}
+
 void DecisionsAndDatabase() {
     char directory[] = "/tmp/concentrate-unit-XXXXXX";
     Check(mkdtemp(directory) != nullptr, "temporary database directory");
@@ -171,7 +163,7 @@ void DecisionsAndDatabase() {
         const double now = static_cast<double>(std::time(nullptr)) - 300;
         {
             SQLite db(path);
-            Check(db.BehaviorValue("schema_version") == 1, "additive schema migration");
+            Check(db.BehaviorValue("schema_version") == 2, "additive schema migration");
             Check(db.FetchRecurringTasks().at(0).at("name") == "Meeting", "recurring rule preserved");
             Check(db.FetchHistory().dump().find("Old title") != std::string::npos, "legacy activity preserved");
             db.SetBehaviorValue("monitoring_mode", "privacy_pause");
@@ -185,12 +177,17 @@ void DecisionsAndDatabase() {
             BehaviorFeatures features;
             features.outsideStreakSeconds = 160;
             DecisionEngine decisions;
-            auto item = decisions.Decide(now, A::Active, B::DISTRACTION, 120, outside, features, {}, {}, false);
-            Check(item.has_value(), "strong observed evidence permits cold-start intervention");
+            TemporalPrediction supported;
+            supported.durationConfidence = .85;
+            supported.stateReliability = .9;
+            supported.median = 45;
+            supported.percentile90 = 100;
+            auto item = decisions.Decide(now, A::Active, B::DISTRACTION, 120, outside, features, {}, supported, false);
+            Check(item.has_value(), "a supported long distraction permits an intervention");
             Check(!decisions.Decide(now, A::Active, B::DEEP_WORK, 3600, outside, features, {}, {}, false),
                   "deep work is never interrupted");
             decisions.Delivered(*item);
-            Check(!decisions.Decide(now + 30, A::Active, B::DISTRACTION, 150, outside, features, {}, {}, false),
+            Check(!decisions.Decide(now + 30, A::Active, B::DISTRACTION, 150, outside, features, {}, supported, false),
                   "cooldown");
             const auto id = monitor.Delivered(*item);
             Check(monitor.Feedback(id, FeedbackAction::Belongs, now + 1), "feedback stored once");
@@ -198,13 +195,13 @@ void DecisionsAndDatabase() {
             auto aligned = outside;
             aligned.app = "editor";
             aligned.relevance = .95;
-            monitor.Observe(aligned, A::Active, PomodoroPhase::None, now + 15);
-            monitor.Observe(aligned, A::Active, PomodoroPhase::None, now + 30);
-            monitor.Observe({}, A::Break, PomodoroPhase::Break, now + 45);
-            monitor.Observe({}, A::Break, PomodoroPhase::Break, now + 60);
-            monitor.Boundary(now + 65);
-            Check(db.LoadBehaviorTransitions(0).size() == 1, "learn and persist a settled transition");
-            Check(db.BehaviorHistory(1)["outcomes"].value("returned", 0) == 1, "observable return outcome");
+            monitor.Observe(aligned, A::Active, PomodoroPhase::None, {15, now + 15});
+            monitor.Observe(aligned, A::Active, PomodoroPhase::None, {30, now + 30});
+            monitor.Observe({}, A::Break, PomodoroPhase::Break, {45, now + 45});
+            monitor.Observe({}, A::Break, PomodoroPhase::Break, {60, now + 60});
+            monitor.Boundary({65, now + 65}, DurationEnding::Shutdown);
+            Check(CountTransitions(db) == 1, "learn and persist a settled transition");
+            Check(db.BehaviorHistory(2)["outcomes"].value("returned", 0) == 1, "observable return outcome");
         }
         {
             SQLite db(path);
@@ -213,12 +210,12 @@ void DecisionsAndDatabase() {
             Check(db.BehaviorValue("monitoring_mode") == "privacy_pause", "privacy mode persisted");
             Check(!db.LoadMarkovCounts().empty(), "model persisted");
             restored.Maintain("reset", now + 120);
-            Check(db.LoadMarkovCounts().empty() && db.LoadBehaviorTransitions(0).size() == 1,
+            Check(db.LoadMarkovCounts().empty() && CountTransitions(db) == 1,
                   "reset leaves retraining history");
             restored.Maintain("retrain", now + 130);
             Check(!db.LoadMarkovCounts().empty(), "retrain reconstructs model");
             restored.Maintain("delete", now + 140);
-            Check(db.LoadMarkovCounts().empty() && db.LoadBehaviorTransitions(0).empty() &&
+            Check(db.LoadMarkovCounts().empty() && CountTransitions(db) == 0 &&
                   db.LoadInterventionFeedback(0).empty(), "separate learned data deletion");
             Check(db.FetchHistory().dump().find("Old title") != std::string::npos, "data deletion leaves history");
         }
@@ -236,6 +233,7 @@ int main() {
         SequencesAndIdle();
         ClassificationAndFeatures();
         DecisionsAndDatabase();
+        TestSemiMarkov();
         TestAnytype();
     } catch (const std::exception &error) {
         std::cerr << error.what() << '\n';

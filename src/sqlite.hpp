@@ -5,16 +5,23 @@
 
 #include <string>
 #include <array>
+#include <functional>
 #include <mutex>
 
 #include "json.hpp"
 #include "common.hpp"
 #include "decision.hpp"
+#include "semimarkov.hpp"
 
 struct StoredTransition {
     BehaviorTransition transition;
     std::vector<MarkovCount> counts;
     bool unusual = false;
+};
+
+struct StoredDuration {
+    StateDuration observation;
+    std::vector<DurationCount> counts;
 };
 
 class SQLite {
@@ -81,13 +88,18 @@ class SQLite {
     void SetBehaviorValue(const std::string &key, const nlohmann::json &value);
     std::vector<BehaviorInterval> RecentBehavior(double now);
     std::vector<MarkovCount> LoadMarkovCounts();
-    std::vector<BehaviorTransition> LoadBehaviorTransitions(double since);
+    std::vector<DurationCount> LoadDurationCounts();
+    void ReplayBehaviorTransitions(double since, const std::function<void(const BehaviorTransition &)> &visit);
+    void ReplayStateDurations(double since, const std::function<void(const StateDuration &)> &visit);
     void SaveBehavior(const std::vector<BehaviorInterval> &intervals,
                       const std::vector<StoredTransition> &transitions,
+                      const std::vector<StoredDuration> &durations,
                       const nlohmann::json &baselines);
-    void ReplaceMarkovCounts(const std::vector<MarkovCount> &counts,
-                             const nlohmann::json &config = nullptr,
-                             std::optional<double> since = std::nullopt);
+    void ReplaceModels(const std::vector<MarkovCount> &transitions,
+                       const std::vector<DurationCount> &durations,
+                       const nlohmann::json &config = nullptr,
+                       std::optional<double> since = std::nullopt);
+    void ReplaceDurationModel(const std::vector<DurationCount> &counts);
     void ClearLearnedBehavior();
     bool PruneBehavior(double before);
     std::int64_t LogIntervention(const Intervention &intervention, bool trackOutcome);

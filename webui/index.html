@@ -789,8 +789,8 @@
                 <div class="behavior-metrics">
                     <div><span>Estimated state</span><strong id="behavior-state">Unknown</strong></div>
                     <div><span>Task alignment</span><strong id="behavior-alignment">—</strong></div>
-                    <div><span>Model confidence</span><strong id="behavior-confidence">—</strong></div>
-                    <div><span>Next distraction / switch</span><strong id="behavior-risk">—</strong></div>
+                    <div><span>Next-state support</span><strong id="behavior-confidence">—</strong></div>
+                    <div><span>Most likely next distinct state</span><strong id="behavior-risk">—</strong></div>
                 </div>
 
                 <div class="behavior-grid">
@@ -812,13 +812,53 @@
                     </article>
                     <article class="behavior-card behavior-wide">
                         <div class="behavior-heading">
-                            <h3>Transition probabilities</h3>
-                            <label>Forecast steps <select id="behavior-steps"></select></label>
+                            <h3>Next distinct state</h3>
+                            <label>Transition count <select id="behavior-steps"></select></label>
                         </div>
                         <p id="behavior-forecast" class="behavior-muted"></p>
                         <div class="behavior-scroll">
                             <table id="behavior-matrix" class="behavior-table" aria-label="Transition probability matrix"></table>
                         </div>
+                    </article>
+                    <article class="behavior-card behavior-wide">
+                        <div class="behavior-heading">
+                            <h3>Current state timing</h3>
+                            <label>Direct destination <select id="behavior-destination"></select></label>
+                        </div>
+                        <p id="behavior-timing-status" class="behavior-muted"></p>
+                        <dl id="behavior-timing-stats" class="behavior-details behavior-timing-stats"></dl>
+                        <p class="behavior-muted">Support and state evidence are heuristic scores. Direct probabilities describe the first transition within each horizon.</p>
+                        <div class="behavior-scroll">
+                            <table id="behavior-horizons" class="behavior-table" aria-label="Conditional predictions from the current state"></table>
+                        </div>
+                        <details id="behavior-occupancy-details" class="behavior-occupancy">
+                            <summary>Future state occupancy</summary>
+                            <p class="behavior-muted">Occupancy allows multiple transitions before each horizon. Unresolved mass shows gaps in the available duration data.</p>
+                            <div id="behavior-occupancy" class="behavior-scroll"></div>
+                        </details>
+                    </article>
+                    <article class="behavior-card behavior-wide">
+                        <div class="behavior-heading">
+                            <h3>State duration distribution</h3>
+                            <label>State <select id="behavior-duration-state"></select></label>
+                        </div>
+                        <p id="behavior-profile-status" class="behavior-muted"></p>
+                        <div class="behavior-duration-charts">
+                            <figure>
+                                <figcaption>Completed and censored observations</figcaption>
+                                <div id="behavior-duration-bars" class="behavior-duration-bars" aria-label="Histogram of observed state durations"></div>
+                                <p class="behavior-muted">Blue indicates completed states. Gray indicates interrupted observations.</p>
+                            </figure>
+                            <figure>
+                                <figcaption>Probability of remaining in the state</figcaption>
+                                <canvas id="behavior-survival" class="behavior-graph" role="img" aria-label="Duration survival curve"></canvas>
+                            </figure>
+                        </div>
+                        <details class="behavior-occupancy">
+                            <summary>Duration bins and model sources</summary>
+                            <div id="behavior-duration-bins" class="behavior-scroll"></div>
+                            <div id="behavior-duration-sources" class="behavior-scroll"></div>
+                        </details>
                     </article>
                     <article class="behavior-card behavior-wide">
                         <div class="behavior-heading">
@@ -851,6 +891,14 @@
                                 <label>Observation windows (minutes) <input name="observation_windows" required></label>
                             </fieldset>
                             <fieldset>
+                                <legend>Duration modeling</legend>
+                                <label>Bin upper bounds (seconds) <input name="duration.bins_seconds" required></label>
+                                <label>Forecast horizons (minutes) <input name="duration.horizons_minutes" required></label>
+                                <label>Minimum completed samples <input type="number" name="duration.minimum_samples" min="1" max="1000" required></label>
+                                <label>Completed samples per context <input type="number" name="duration.context_minimum_samples" min="2" max="2000" required></label>
+                                <label>Completed samples per transition <input type="number" name="duration.edge_minimum_samples" min="2" max="1000" required></label>
+                            </fieldset>
+                            <fieldset>
                                 <legend>Context</legend>
                                 <label><input type="checkbox" name="model.time_of_day"> Time of day</label>
                                 <label><input type="checkbox" name="model.weekday"> Weekday</label>
@@ -862,7 +910,7 @@
                                 <legend>Notifications</legend>
                                 <label><input type="checkbox" name="notifications.enabled"> Enable adaptive notifications</label>
                                 <label>Minimum confidence <input type="number" name="notifications.confidence" min=".1" max=".99" step=".01" required></label>
-                                <label>Distraction delay (seconds) <input type="number" name="notifications.distraction_seconds" min="30" max="3600" required></label>
+                                <label>Minimum distraction delay (seconds) <input type="number" name="notifications.distraction_seconds" min="30" max="3600" required></label>
                                 <label>Cooldown (minutes) <input type="number" name="notifications.cooldown_minutes" min="1" max="180" required></label>
                                 <label>Hourly limit <input type="number" name="notifications.hourly_limit" min="1" max="10" required></label>
                                 <label>Daily limit <input type="number" name="notifications.daily_limit" min="1" max="24" required></label>
@@ -877,7 +925,7 @@
                             <div class="behavior-actions">
                                 <button class="behavior-button behavior-primary" type="submit">Save settings</button>
                                 <button class="behavior-button" type="button" data-model-action="reset">Reset model</button>
-                                <button class="behavior-button" type="button" data-model-action="retrain">Retrain from recorded transitions</button>
+                                <button class="behavior-button" type="button" data-model-action="retrain">Retrain from recorded behavior</button>
                                 <button class="behavior-button behavior-danger" type="button" data-model-action="delete">Delete learned data</button>
                             </div>
                         </form>

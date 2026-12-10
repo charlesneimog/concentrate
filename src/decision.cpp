@@ -64,7 +64,7 @@ ActivityFeedback DecisionEngine::ActivityRule(const std::string &key) const {
 std::optional<Intervention> DecisionEngine::Decide(
     double now, ActivityStatus status, BehaviorState state, double stateSeconds,
     const ActivityContext &activity, const BehaviorFeatures &features,
-    const BehaviorBaselines &baselines, const MarkovPrediction &prediction,
+    const BehaviorBaselines &baselines, const TemporalPrediction &prediction,
     bool finishedDeepWork) const {
     if (!m_Config.enabled || state == BehaviorState::DEEP_WORK || activity.ignored ||
         now < m_SnoozedUntil || (status != ActivityStatus::Active && status != ActivityStatus::Break))
@@ -106,38 +106,45 @@ std::optional<Intervention> DecisionEngine::Decide(
         (activity.passive && activity.relevance < 0)) return std::nullopt;
     const bool pomodoro = features.pomodoro == PomodoroPhase::Focus;
     const auto recent = std::ranges::min_element(features.windows, {}, &WindowFeatures::minutes);
-    const bool trusted = prediction.confidence >= m_Config.minimumConfidence;
-    const double risk = prediction.probabilities[static_cast<size_t>(BehaviorState::DISTRACTION)];
+    const double durationEvidence = std::min(prediction.durationConfidence, prediction.stateReliability);
+    const double timedEvidence = std::min({prediction.conditionalConfidence, prediction.transitionConfidence,
+                                           prediction.stateReliability});
+    const bool trusted = timedEvidence >= m_Config.minimumConfidence;
+    const auto distractionRisk = prediction.DirectWithin(10, BehaviorState::DISTRACTION);
 
     if (state == BehaviorState::DISTRACTION && !activity.recurring && !activity.task.empty()) {
-        const double confidence = std::max(prediction.confidence,
-            activity.strongEvidence ? .9 : (activity.hasTaskRules && !activity.passive ? .66 : 0.0));
-        const double usualReturn = baselines.returnSeconds.samples >= 8
-            ? std::min(180.0, baselines.returnSeconds.mean + baselines.returnSeconds.deviation) : 0;
-        if (!pomodoro && features.outsideStreakSeconds >= 12 * 60)
-            return make(InterventionKind::ReviseTask, confidence, features.outsideStreakSeconds, 12 * 60);
-        const double threshold = std::max<double>(usualReturn, m_Config.distractionSeconds) *
-                                 (pomodoro || (trusted && risk >= .35) ? .8 : 1);
-        return make(InterventionKind::ReturnToTask, confidence, features.outsideStreakSeconds, threshold);
+        const auto expected = prediction.DirectWithin(5, BehaviorState::FOCUSED_WORK);
+        const auto deep = prediction.DirectWithin(5, BehaviorState::DEEP_WORK);
+        if (trusted && expected.value_or(0) + deep.value_or(0) >= .45) return std::nullopt;
+        if (!prediction.median || prediction.durationConfidence <= 0) return std::nullopt;
+        const double typical = prediction.percentile90.value_or(*prediction.median * 1.5);
+        const double minimum = std::max(typical, m_Config.distractionSeconds * (pomodoro ? .75 : 1));
+        const double away = std::min(stateSeconds, features.outsideStreakSeconds);
+        if (!pomodoro && away >= std::max(12 * 60.0, typical * 1.5))
+            return make(InterventionKind::ReviseTask, durationEvidence, away, std::max(12 * 60.0, typical * 1.5));
+        return make(InterventionKind::ReturnToTask, durationEvidence, away, minimum);
     }
 
     if (state == BehaviorState::CONTEXT_SWITCHING && recent != features.windows.end() &&
         recent->projectSwitches >= 3) {
         const double rate = recent->projectSwitches * 60.0 / recent->minutes;
-        if (recent->projectSwitches >= 4 || baselines.projectSwitchesPerHour.Unusual(rate, 12))
-            return make(InterventionKind::ProjectSwitching, .82, stateSeconds, 60);
+        if (baselines.projectSwitchesPerHour.Unusual(rate, 12) ||
+            (recent->projectSwitches >= 4 && prediction.unusuallyLong)) {
+            const auto confidence = std::min(.85, prediction.stateReliability);
+            return make(InterventionKind::ProjectSwitching, confidence, stateSeconds,
+                        prediction.median.value_or(60));
+        }
     }
 
-    if (!pomodoro && features.sinceBreakSeconds >= 50 * 60 &&
-        state != BehaviorState::FOCUSED_WORK) {
-        const double usualSession = baselines.sessionSeconds.samples >= 8
-            ? std::clamp(baselines.sessionSeconds.mean, 50 * 60.0, 100 * 60.0) : 50 * 60.0;
-        return make(InterventionKind::TakeBreak, .83, features.sinceBreakSeconds, usualSession);
+    if (!pomodoro && features.sinceBreakSeconds >= 50 * 60 && state != BehaviorState::FOCUSED_WORK &&
+        baselines.sessionSeconds.samples >= 8) {
+        const double usualSession = std::clamp(baselines.sessionSeconds.mean, 50 * 60.0, 100 * 60.0);
+        return make(InterventionKind::TakeBreak, prediction.stateReliability, features.sinceBreakSeconds, usualSession);
     }
 
-    if (!pomodoro && trusted && risk >= .30 && state == BehaviorState::EXPLORATION &&
+    if (!pomodoro && trusted && distractionRisk.value_or(0) >= .30 && state == BehaviorState::EXPLORATION &&
         activity.relevance >= .5 && !activity.recurring)
-        return make(InterventionKind::StartFocus, prediction.confidence, stateSeconds, 180);
+        return make(InterventionKind::StartFocus, timedEvidence, stateSeconds, prediction.median.value_or(180));
 
     return std::nullopt;
 }

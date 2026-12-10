@@ -1,12 +1,24 @@
 #pragma once
 
 #include <array>
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
 #include "behavior.hpp"
+
+inline constexpr size_t kPredictiveStates = static_cast<size_t>(BehaviorState::UNKNOWN);
+inline constexpr size_t kMaxModelContexts = 96;
+
+constexpr bool IsPredictiveState(BehaviorState state) {
+    return static_cast<size_t>(state) < kPredictiveStates;
+}
+
+constexpr bool IsAdmissible(BehaviorState from, BehaviorState to) {
+    return IsPredictiveState(from) && IsPredictiveState(to) && from != to;
+}
 
 struct MarkovConfig {
     double smoothing = 1;
@@ -27,6 +39,33 @@ struct ModelContext {
     std::string project;
     std::string category;
     bool pomodoro = false;
+
+    bool operator==(const ModelContext &) const = default;
+};
+
+std::vector<std::string> ModelContexts(const MarkovConfig &config, const ModelContext &context);
+double ForgettingFactor(double halfLifeDays, double sampleAt, double now);
+
+struct ObservationTime {
+    double steady;
+    double wall;
+};
+
+enum class DurationEnding {
+    Transition, Uncertain, Disabled, PrivacyPause, Shutdown, Suspend, Locked, Missing, IpcFailure,
+    ClockChange, SettingsChange, Historical
+};
+
+struct StateDuration {
+    BehaviorState state = BehaviorState::UNKNOWN;
+    BehaviorState next = BehaviorState::UNKNOWN;
+    double startedAt = 0;
+    double endedAt = 0;
+    double seconds = 0;
+    ModelContext context;
+    DurationEnding ending = DurationEnding::Uncertain;
+
+    bool Completed() const { return IsAdmissible(state, next); }
 };
 
 struct BehaviorTransition {
@@ -45,27 +84,41 @@ struct MarkovCount {
 };
 
 struct MarkovPrediction {
-    std::array<double, kBehaviorStates> probabilities{};
+    std::array<double, kPredictiveStates> probabilities{};
     BehaviorState next = BehaviorState::UNKNOWN;
     double samples = 0;
+    double contextSamples = 0;
     double confidence = 0;
     double entropy = 0;
     std::string context;
+    bool contextFallback = false;
 };
 
 class StateSequence {
   public:
     explicit StateSequence(double minimumDwell = 8) : m_MinimumDwell(minimumDwell) {}
-    std::optional<BehaviorTransition> Observe(BehaviorState state, const ModelContext &context,
-                                              double now);
-    void Boundary();
+    std::optional<StateDuration> Observe(BehaviorState state, const ModelContext &context,
+                                         ObservationTime now);
+    std::optional<StateDuration> Boundary(ObservationTime now, DurationEnding ending);
+    BehaviorState Current() const { return m_Current.state; }
+    bool Pending() const { return IsPredictiveState(m_Candidate.state); }
+    const ModelContext &Context() const { return m_Current.context; }
+    double StartedAt() const { return m_Current.start.wall; }
+    double Elapsed(double steadyNow) const;
 
   private:
+    struct StateStart {
+        BehaviorState state = BehaviorState::UNKNOWN;
+        ObservationTime start{};
+        ModelContext context;
+    };
+    std::optional<StateDuration> Finish(ObservationTime end, BehaviorState next,
+                                         DurationEnding ending) const;
+
     double m_MinimumDwell;
-    BehaviorState m_Previous = BehaviorState::UNKNOWN;
-    BehaviorState m_Candidate = BehaviorState::UNKNOWN;
-    ModelContext m_PreviousContext;
-    double m_Since = 0;
+    StateStart m_Current;
+    StateStart m_Candidate;
+    std::optional<ObservationTime> m_Last;
 };
 
 class MarkovChain {
@@ -78,8 +131,8 @@ class MarkovChain {
     std::vector<MarkovCount> Counts() const;
     MarkovPrediction Predict(BehaviorState from, const ModelContext &context, double now,
                              unsigned steps = 1) const;
-    std::array<MarkovPrediction, kBehaviorStates> Matrix(const ModelContext &context,
-                                                        double now) const;
+    std::array<MarkovPrediction, kPredictiveStates> Matrix(const ModelContext &context,
+                                                          double now) const;
     bool Unusual(const BehaviorTransition &transition) const;
 
   private:
@@ -87,18 +140,16 @@ class MarkovChain {
         double weight = 0;
         double updatedAt = 0;
     };
-    using MatrixCounts = std::array<std::array<Count, kBehaviorStates>, kBehaviorStates>;
+    using MatrixCounts = std::array<std::array<Count, kPredictiveStates>, kPredictiveStates>;
     struct ContextCounts {
         // Store only observed edges until there is enough evidence for prediction.
         std::unordered_map<size_t, Count> edges;
     };
 
-    std::vector<std::string> Contexts(const ModelContext &context) const;
     MarkovPrediction Row(BehaviorState from, const std::vector<std::string> &contexts,
                          double now) const;
     double Decayed(const Count &count, double now) const;
 
-    static constexpr size_t kContextLimit = 96;
     MarkovConfig m_Config;
     MatrixCounts m_Global{};
     std::unordered_map<std::string, ContextCounts> m_Contexts;

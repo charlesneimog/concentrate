@@ -149,7 +149,7 @@ class HyprlandConnection(socketserver.BaseRequestHandler):
 
 class Stream:
     def __init__(self, port):
-        self.connection = http.client.HTTPConnection("127.0.0.1", port, timeout=8)
+        self.connection = http.client.HTTPConnection("127.0.0.1", port, timeout=20)
         self.connection.request("GET", "/api/v1/stream")
         self.response = self.connection.getresponse()
         assert self.response.status == 200
@@ -245,7 +245,9 @@ def test_niri(binary, root, env):
         call(port, "/api/v1/stream", status=503)
         assert call(port, "/api/v1/dashboard")["recurring"] == []
         call(port, "/api/v1/focus/rules", {"task_title": "Markov chain", "allowed_app_ids": ["editor"]})
-        stream.wait(lambda frame: frame["behavior"]["state"] == "FOCUSED_WORK")
+        confirmed = stream.wait(lambda frame: frame["behavior"]["confirmed_state"] == "FOCUSED_WORK",
+                                timeout=12)
+        assert confirmed["behavior"]["temporal"]["elapsed_seconds"] >= 8
         call(port, "/api/v1/task/recurring_tasks", {"name": "Meeting", "appIds": ["video-call"], "color": "blue"})
         call(port, "/api/v1/task/recurring_tasks", {"name": "Meeting", "appIds": ["video-call"], "color": "red"})
         assert call(port, "/api/v1/task/recurring_tasks")[0]["color"] == "red"
@@ -278,7 +280,19 @@ def test_niri(binary, root, env):
         call(port, "/api/v1/pomodoro/state", {"is_running": False, "phase": "focus-1"})
         stream.wait(lambda frame: frame["current"].get("title") == "Markov chain")
         model = call(port, "/api/v1/behavior/model?steps=4")
-        assert model["steps"] == 4 and len(model["matrix"]) == 8
+        assert model["steps"] == 4 and len(model["matrix"]) == 7
+        assert "UNKNOWN" not in model["states"]
+        for index, row in enumerate(model["matrix"]):
+            assert row["probabilities"][index] == 0
+            assert abs(sum(row["probabilities"]) - 1) < 1e-9
+        profile = call(port, "/api/v1/behavior/model?duration_state=2&occupancy=1")["duration_profile"]
+        assert profile["state"] == "FOCUSED_WORK" and len(profile["histogram"]) == 14
+        assert "survival" in profile
+        call(port, "/api/v1/behavior/settings", {"duration": {"bins_seconds": [60, 15]}}, status=400)
+        settings = call(port, "/api/v1/behavior/settings",
+                        {"duration": {"bins_seconds": [15, 60, 180], "horizons_minutes": [3, 10]}})
+        assert settings["duration"]["horizons_minutes"] == [3, 10]
+        assert len(call(port, "/api/v1/behavior/model")["duration_profile"]["histogram"]) == 4
         assert call(port, "/api/v1/behavior/history?days=7")["daily"]
         call(port, "/api/v1/behavior/settings", {"observation_windows": [99]}, status=400)
         call(port, "/api/v1/current", headers={"Host": "outside.example"}, status=403)
@@ -288,6 +302,9 @@ def test_niri(binary, root, env):
             assert db.execute("SELECT count(*) FROM focus_log WHERE title='PRIVATE'").fetchone()[0] == 0
             assert db.execute("SELECT count(*) FROM behavior_observations").fetchone()[0] > 0
             assert db.execute("SELECT count(*) FROM behavior_transitions").fetchone()[0] == 0
+            measured = db.execute("SELECT state,next_state,seconds FROM behavior_durations").fetchall()
+            assert len(measured) == 1 and measured[0][0] == 1 and measured[0][1] is None
+            assert measured[0][2] >= 8
     finally:
         if service.poll() is None:
             service.kill()

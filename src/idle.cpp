@@ -74,12 +74,12 @@ bool IdleMonitor::Inactive() const {
     return m_Notified ? m_Idle : m_LogindIdle;
 }
 
-bool IdleMonitor::TakeBoundary() {
+IdleBoundary IdleMonitor::TakeBoundary() {
     const double offset = ClockOffset();
-    const bool gap = m_Boundary || offset - m_ClockOffset > .5;
+    const auto boundary = offset - m_ClockOffset > .5 ? IdleBoundary::Suspend : m_Boundary;
     m_ClockOffset = offset;
-    m_Boundary = false;
-    return gap;
+    m_Boundary = IdleBoundary::None;
+    return boundary;
 }
 
 double IdleMonitor::ClockOffset() const {
@@ -130,7 +130,7 @@ void IdleMonitor::GlobalRemoved(void *data, wl_registry *, uint32_t name) {
         return;
     }
     self.SetTimeout(self.m_Timeout);
-    self.m_Boundary = true;
+    self.m_Boundary = std::max(self.m_Boundary, IdleBoundary::SourceLost);
 }
 
 void IdleMonitor::Idled(void *data, ext_idle_notification_v1 *) {
@@ -162,7 +162,7 @@ int IdleMonitor::PrepareWaylandRead() {
     while (wl_display_prepare_read(m_Display) != 0) {
         if (wl_display_dispatch_pending(m_Display) < 0) {
             CloseWayland();
-            m_Boundary = true;
+            m_Boundary = std::max(m_Boundary, IdleBoundary::SourceLost);
             return -1;
         }
     }
@@ -177,7 +177,7 @@ void IdleMonitor::FinishWaylandRead(bool readable) {
     if (readable) {
         if (wl_display_read_events(m_Display) < 0) {
             CloseWayland();
-            m_Boundary = true;
+            m_Boundary = std::max(m_Boundary, IdleBoundary::SourceLost);
         }
     } else {
         wl_display_cancel_read(m_Display);
@@ -216,7 +216,7 @@ int IdleMonitor::LogindFd() const {
 void IdleMonitor::Dispatch() {
     if (m_Display && wl_display_dispatch_pending(m_Display) < 0) {
         CloseWayland();
-        m_Boundary = true;
+        m_Boundary = std::max(m_Boundary, IdleBoundary::SourceLost);
     }
     if (!m_Bus) return;
     if (!dbus_connection_read_write(m_Bus, 0)) {
@@ -225,7 +225,7 @@ void IdleMonitor::Dispatch() {
         m_Bus = nullptr;
         m_SessionPath.clear();
         m_Suspended = m_Locked = m_LogindIdle = false;
-        m_Boundary = true;
+        m_Boundary = std::max(m_Boundary, IdleBoundary::SourceLost);
         return;
     }
     while (auto *signal = dbus_connection_pop_message(m_Bus)) {
@@ -239,7 +239,7 @@ void IdleMonitor::ReadLogindSignal(DBusMessage *message) {
         dbus_bool_t sleeping = false;
         if (dbus_message_get_args(message, nullptr, DBUS_TYPE_BOOLEAN, &sleeping, DBUS_TYPE_INVALID)) {
             m_Suspended = sleeping;
-            m_Boundary = true;
+            m_Boundary = IdleBoundary::Suspend;
         }
         return;
     }
@@ -252,5 +252,5 @@ void IdleMonitor::ReadLogindSignal(DBusMessage *message) {
         if (dbus_message_iter_init(message, &items) && dbus_message_iter_next(&items))
             ReadHints(items, m_Locked, m_LogindIdle);
     }
-    if (before != m_Locked) m_Boundary = true;
+    if (before != m_Locked) m_Boundary = std::max(m_Boundary, IdleBoundary::Lock);
 }

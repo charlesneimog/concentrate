@@ -307,7 +307,9 @@ bool Concentrate::InitServer() {
         {
             std::lock_guard lock(m_BehaviorMutex);
             const auto config = BehaviorConfig::Parse(body, m_Adaptive->Config());
-            m_Adaptive->ApplyConfig(config, Now());
+            const auto steady = std::chrono::duration<double>(
+                std::chrono::steady_clock::now().time_since_epoch()).count();
+            m_Adaptive->ApplyConfig(config, {steady, Now()});
             Reply(res, config.Json());
         }
         m_BehaviorConfigChanged.store(true);
@@ -315,8 +317,13 @@ bool Concentrate::InitServer() {
     }));
     m_Server.Get("/api/v1/behavior/model", Api([this](const auto &req, auto &res) {
         const int steps = QueryNumber(req, "steps", 1, 8);
+        std::optional<BehaviorState> durationState;
+        if (req.has_param("duration_state"))
+            durationState = static_cast<BehaviorState>(QueryNumber(req, "duration_state", 2,
+                                                       static_cast<int>(kPredictiveStates)) - 1);
+        const bool occupancy = req.get_param_value("occupancy") == "1";
         std::lock_guard lock(m_BehaviorMutex);
-        Reply(res, m_Adaptive->Model(steps, Now()));
+        Reply(res, m_Adaptive->Model(steps, Now(), durationState, occupancy));
     }));
     m_Server.Get("/api/v1/behavior/history", Api([this](const auto &req, auto &res) {
         Reply(res, m_SQLite->BehaviorHistory(QueryNumber(req, "days", 7, 30)));

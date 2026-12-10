@@ -2,6 +2,7 @@ import { setMonitoringEnabled } from "../api/client.js";
 
 const states = ["Deep work", "Focused work", "Exploration", "Context switching",
     "Distraction", "Break", "Idle", "Unknown"];
+const predictiveStates = states.slice(0, -1);
 const stateKeys = ["DEEP_WORK", "FOCUSED_WORK", "EXPLORATION", "CONTEXT_SWITCHING",
     "DISTRACTION", "BREAK", "IDLE", "UNKNOWN"];
 const shortStates = ["Deep", "Focused", "Explore", "Switching", "Distraction", "Break", "Idle", "Unknown"];
@@ -25,6 +26,8 @@ const stateIndex = (key) => {
     const index = stateKeys.indexOf(key);
     return index >= 0 ? index : 7;
 };
+const predictedIndex = (key) => stateIndex(key) < predictiveStates.length ? stateIndex(key) : 1;
+const modelSource = (source) => (source || "global").replace(/^([^:]+):/, "$1 · ");
 const withSpaces = (value) => value ? value.replaceAll("_", " ") : "";
 const dateLabel = (seconds) => new Date(seconds * 1000).toLocaleDateString(undefined, { weekday: "short", day: "numeric" });
 const timeLabel = (seconds) => new Date(seconds * 1000).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
@@ -83,7 +86,21 @@ export class BehaviorView {
         this.pending = null;
         this.renderedVersion = null;
 
-        states.forEach((name, index) => get("from").add(new Option(name, String(index))));
+        predictiveStates.forEach((name, index) => {
+            get("from").add(new Option(name, String(index)));
+            get("duration-state").add(new Option(name, String(index)));
+            get("destination").add(new Option(name, String(index)));
+        });
+        get("destination").value = String(stateIndex("DISTRACTION"));
+        this.durationState = null;
+        get("duration-state").onchange = () => {
+            this.durationState = Number(get("duration-state").value);
+            this.refresh(true);
+        };
+        get("destination").onchange = () => this.renderTiming();
+        get("occupancy-details").addEventListener("toggle", () => {
+            if (get("occupancy-details").open) this.refresh(true);
+        });
         for (let step = 1; step <= 8; step++) get("steps").add(new Option(String(step)));
         get("from").onchange = () => {
             this.from = Number(get("from").value);
@@ -122,7 +139,14 @@ export class BehaviorView {
                 finally { button.disabled = false; }
             };
         });
-        new ResizeObserver(() => this.drawGraph()).observe(get("graph"));
+        const resize = new ResizeObserver((entries) => {
+            for (const entry of entries) {
+                if (entry.target === get("graph")) this.drawGraph();
+                else this.drawSurvival();
+            }
+        });
+        resize.observe(get("graph"));
+        resize.observe(get("survival"));
         for (const [index, label] of states.entries()) {
             const item = node("span", null, get("legend"));
             node("i", null, item).style.backgroundColor = colors[index];
@@ -149,8 +173,12 @@ export class BehaviorView {
         this.snapshot = snapshot;
         if (this.active) {
             this.renderLive();
-            if (old?.behavior_version !== snapshot.behavior_version ||
+            const liveAge = Math.floor((snapshot.behavior.temporal?.elapsed_seconds || 0) / 30);
+            const previousAge = Math.floor((old?.behavior?.temporal?.elapsed_seconds || 0) / 30);
+            if ((get("occupancy-details").open && liveAge !== previousAge) ||
+                old?.behavior_version !== snapshot.behavior_version ||
                 old?.behavior?.state !== snapshot.behavior.state ||
+                old?.behavior?.confirmed_state !== snapshot.behavior.confirmed_state ||
                 old?.behavior?.prediction?.context !== snapshot.behavior.prediction.context) this.refresh();
         }
     }
@@ -163,8 +191,7 @@ export class BehaviorView {
         get("state").textContent = states[stateIndex(current.state)];
         get("alignment").textContent = percentage(current.alignment);
         get("confidence").textContent = trusted ? percentage(prediction.confidence) : "Learning";
-        get("risk").textContent = trusted ?
-            percentage(prediction.probabilities[4]) + " / " + percentage(prediction.probabilities[3]) : "—";
+        get("risk").textContent = trusted ? states[stateIndex(prediction.next)] : "—";
         const context = [statusNames[current.status], current.project, current.subject,
             current.status === "active" && current.alignment != null ? current.evidence : ""];
         get("context").textContent = [...new Set(context.filter(Boolean))].join(" · ");
@@ -172,6 +199,7 @@ export class BehaviorView {
         get("privacy").textContent = paused ? "Resume monitoring" : "Privacy pause";
         get("privacy").setAttribute("aria-pressed", String(paused));
         this.renderFeatures();
+        this.renderTiming();
     }
 
     renderFeatures() {
@@ -227,7 +255,11 @@ export class BehaviorView {
         const needHistory = force || this.renderedVersion !== version || !this.history;
         const steps = Number(get("steps").value) || 1;
         this.pending = (async () => {
-            const jobs = [request("model?steps=" + steps)];
+            const selected = this.durationState ?? predictedIndex(this.snapshot?.behavior.confirmed_state);
+            get("duration-state").value = String(selected);
+            const modelQuery = new URLSearchParams({ steps, duration_state: selected + 1,
+                occupancy: get("occupancy-details").open ? 1 : 0 });
+            const jobs = [request("model?" + modelQuery)];
             if (needHistory) jobs.push(request("history?days=7"));
             const [model, history] = await Promise.all(jobs);
             this.model = model;
@@ -237,6 +269,8 @@ export class BehaviorView {
             }
             if (!this.active) return;
             this.renderModel();
+            this.renderDuration();
+            this.renderOccupancy();
             if (history) {
                 this.renderTimeline();
                 this.renderInterventions();
@@ -263,13 +297,13 @@ export class BehaviorView {
             });
             return [states[index], ...cells];
         });
-        table(get("matrix"), ["From / to", ...shortStates], rows);
+        table(get("matrix"), ["From / to", ...shortStates.slice(0, rows.length)], rows);
         const forecast = this.model.forecast;
         get("forecast").textContent = forecast.confidence > 0 ?
-            (this.model.steps + "-step estimate · " + states[stateIndex(forecast.next)] +
-             " · confidence " + percentage(forecast.confidence)) :
-            "Learning the transition patterns for this state. The table shows smoothed estimates.";
-        if (this.from == null) get("from").value = String(stateIndex(this.snapshot?.behavior.state));
+            ("After " + this.model.steps + (this.model.steps === 1 ? " transition" : " transitions") +
+             " · " + states[stateIndex(forecast.next)] + " · support " + percentage(forecast.confidence)) :
+            "The table shows smoothed next-state estimates. Current-state transitions need more observations.";
+        if (this.from == null) get("from").value = String(predictedIndex(this.snapshot?.behavior.confirmed_state));
         this.drawGraph();
     }
 
@@ -285,7 +319,7 @@ export class BehaviorView {
         const ctx = canvas.getContext("2d");
         if (!ctx) return;
         ctx.scale(scale, scale);
-        const from = this.from ?? stateIndex(this.snapshot?.behavior.state);
+        const from = this.from ?? predictedIndex(this.snapshot?.behavior.confirmed_state);
         const row = this.model.matrix[from];
         const x1 = 68;
         const x2 = Math.max(x1 + 48, width - 83);
@@ -293,9 +327,10 @@ export class BehaviorView {
         const foreground = dark() ? "#e5edf9" : "#26354b";
         ctx.font = "11px system-ui";
         ctx.lineCap = "round";
-        for (let to = 0; to < states.length; to++) {
-            const y = 12 + (height - 24) * to / 7;
+        for (let to = 0; to < row.probabilities.length; to++) {
+            const y = 12 + (height - 24) * to / (row.probabilities.length - 1);
             const p = row.probabilities[to];
+            if (p <= 0) continue;
             const bend = (x1 + x2) / 2;
             ctx.beginPath();
             ctx.moveTo(x1, middle);
@@ -320,6 +355,164 @@ export class BehaviorView {
             "Model used · " + row.context + " · " + row.samples.toFixed(1) + " weighted samples" :
             "Learning · " + row.samples.toFixed(1) + " weighted samples";
         canvas.setAttribute("aria-label", "Outgoing transitions from " + states[from] + ". Values are in the table.");
+    }
+
+    renderTiming() {
+        const snapshot = this.snapshot?.behavior;
+        const forecast = snapshot?.temporal;
+        const output = get("timing-stats");
+        output.replaceChildren();
+        if (!forecast || forecast.state === "UNKNOWN") {
+            get("timing-status").textContent = snapshot?.state_pending ?
+                "Confirming the observed state." : "Waiting for a confirmed behavioral state.";
+        } else if (snapshot.state_pending) {
+            get("timing-status").textContent = "Confirming a possible state change.";
+        } else {
+            const context = forecast.context_fallback ? "global fallback" : modelSource(forecast.context);
+            get("timing-status").textContent = forecast.conditional_confidence > 0 ?
+                states[stateIndex(forecast.state)] + " · " + context :
+                states[stateIndex(forecast.state)] + " · limited duration data at this elapsed time";
+        }
+        const time = (value) => value == null ? "—" : duration(value);
+        const metrics = [
+            ["Elapsed", forecast?.state === "UNKNOWN" ? "—" : time(forecast?.elapsed_seconds)],
+            ["Typical state duration", time(forecast?.median_seconds)],
+            ["Median remaining", time(forecast?.remaining_median_seconds)],
+            ["Duration support", forecast?.duration_confidence > 0 ? percentage(forecast.duration_confidence) : "Learning"],
+            ["Support at current age", forecast?.conditional_confidence > 0 ? percentage(forecast.conditional_confidence) : "Insufficient"],
+            ["State evidence", forecast?.state_reliability > 0 ? percentage(forecast.state_reliability) : "Insufficient"],
+        ];
+        if (forecast?.next_given_elapsed?.length) {
+            const probabilities = forecast.next_given_elapsed;
+            const best = probabilities.indexOf(Math.max(...probabilities));
+            metrics.push(["Most likely next at this age", predictiveStates[best] + " (" + percentage(probabilities[best]) + ")"]);
+        }
+        if (forecast?.unusually_long) metrics.push(["Duration pattern", "Longer than the estimated 90th percentile"]);
+        for (const [name, value] of metrics) {
+            node("dt", name, output);
+            node("dd", value, output);
+        }
+        const destination = Number(get("destination").value);
+        table(get("horizons"), ["Horizon", "Remain in this state", "Exit this state",
+            "Next is " + predictiveStates[destination]?.toLowerCase(), "Next is focused work"], (forecast?.horizons || []).map((row) => [
+            row.minutes + " min", percentage(row.remain), percentage(row.exit), percentage(row.direct?.[destination]),
+            percentage(row.direct ? row.direct[0] + row.direct[1] : null),
+        ]));
+    }
+
+    renderDuration() {
+        const profile = this.model?.duration_profile;
+        if (!profile) return;
+        const typical = profile.median_seconds == null ? "" : " · median " + duration(profile.median_seconds);
+        const sample = profile.effective_completed.toFixed(1);
+        const selection = predictiveStates[predictedIndex(profile.state)];
+        const notes = [selection, profile.context_fallback ? "global fallback" : modelSource(profile.context),
+            profile.completed + " completed",
+            profile.censored + " censored", sample + " effective completed" + typical];
+        if (profile.completed_mean_seconds != null)
+            notes.push("Completed mean " + duration(profile.completed_mean_seconds));
+        if (profile.direct_focus_median_seconds != null)
+            notes.push("Directly to focused work · median " + duration(profile.direct_focus_median_seconds));
+        const returned = this.model?.baselines?.return;
+        if (profile.state === "DISTRACTION" && returned?.samples >= 8)
+            notes.push("Observed return to task · mean " + duration(returned.mean));
+        get("profile-status").textContent = notes.join(" · ");
+
+        const bars = get("duration-bars");
+        bars.replaceChildren();
+        const peak = Math.max(1, ...profile.histogram.map((bin) => bin.effective_completed + bin.effective_censored));
+        const rows = [];
+        let previous = 0;
+        for (const [index, bin] of profile.histogram.entries()) {
+            const upper = bin.upper_seconds;
+            const label = upper == null ? ">" + duration(previous) : duration(upper);
+            const range = upper == null ? "Over " + duration(previous) :
+                duration(previous) + " to " + duration(upper);
+            const column = node("div", null, bars);
+            column.className = "behavior-duration-bin";
+            column.title = range + " · " + bin.completed + " completed · " + bin.censored + " censored";
+            const track = node("div", null, column);
+            track.className = "behavior-duration-track";
+            const complete = node("div", null, track);
+            complete.className = "behavior-duration-completed";
+            complete.style.height = (bin.effective_completed / peak * 100) + "%";
+            const censored = node("div", null, track);
+            censored.className = "behavior-duration-censored";
+            censored.style.height = (bin.effective_censored / peak * 100) + "%";
+            node("small", label, column);
+            rows.push([range, bin.completed, bin.censored, bin.effective_completed.toFixed(1),
+                percentage(profile.survival[index + 1]?.survival)]);
+            if (upper != null) previous = upper;
+        }
+        const bins = get("duration-bins");
+        bins.replaceChildren();
+        table(bins, ["Duration", "Completed", "Censored", "Effective completed", "Survival at upper bound"], rows);
+        const sources = get("duration-sources");
+        sources.replaceChildren();
+        table(sources, ["Next state", "Duration source"],
+            profile.edge_contexts.flatMap((source, index) => source ?
+                [[predictiveStates[index], modelSource(source.context) +
+                    (source.transition_specific ? " · this transition" : " · state duration")]] : []));
+        this.drawSurvival();
+    }
+
+    drawSurvival() {
+        if (!this.active || !this.model?.duration_profile) return;
+        const canvas = get("survival");
+        const width = canvas.clientWidth;
+        const height = canvas.clientHeight;
+        if (!width || !height) return;
+        const scale = window.devicePixelRatio || 1;
+        canvas.width = Math.round(width * scale);
+        canvas.height = Math.round(height * scale);
+        const ctx = canvas.getContext("2d");
+        if (!ctx) return;
+        ctx.scale(scale, scale);
+        const survival = this.model.duration_profile.survival;
+        const fg = dark() ? "#d5def0" : "#526179";
+        ctx.fillStyle = fg;
+        ctx.font = "11px system-ui";
+        if (survival.length < 2) {
+            ctx.fillText("More completed durations are needed.", 12, 26);
+            return;
+        }
+        const maximum = survival.at(-1).seconds;
+        const plot = { x: 35, y: 16, width: Math.max(1, width - 80), height: Math.max(1, height - 41) };
+        ctx.strokeStyle = dark() ? "#53627a" : "#d9e1ef";
+        for (const p of [0, .5, 1]) {
+            const y = plot.y + (1 - p) * plot.height;
+            ctx.fillText(percentage(p), 0, y + 4);
+            ctx.beginPath();
+            ctx.moveTo(plot.x, y);
+            ctx.lineTo(plot.x + plot.width, y);
+            ctx.stroke();
+        }
+        ctx.fillText("0s", plot.x, height - 5);
+        const lastLabel = duration(maximum);
+        ctx.fillText(lastLabel, plot.x + plot.width - ctx.measureText(lastLabel).width, height - 5);
+        ctx.strokeStyle = dark() ? "#85b1ff" : "#2563eb";
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        survival.forEach((point, index) => {
+            const x = plot.x + point.seconds / maximum * plot.width;
+            const y = plot.y + (1 - point.survival) * plot.height;
+            if (index === 0) ctx.moveTo(x, y);
+            else ctx.lineTo(x, y);
+        });
+        ctx.stroke();
+    }
+
+    renderOccupancy() {
+        const output = get("occupancy");
+        output.replaceChildren();
+        const rows = this.model?.occupancy;
+        if (!get("occupancy-details").open) return;
+        if (!rows?.length) {
+            node("p", "Occupancy needs a confirmed state and observed durations.", output);
+            return;
+        }
+        table(output, ["Horizon", ...shortStates.slice(0, predictiveStates.length), "Unresolved"],
+            rows.map((row) => [row.minutes + " min", ...row.probabilities.map(percentage), percentage(row.unresolved)]));
     }
 
     renderTimeline() {
@@ -428,11 +621,11 @@ export class BehaviorView {
 
     async saveSettings(event) {
         event.preventDefault();
-        const config = { model: {}, notifications: {} };
+        const config = { model: {}, notifications: {}, duration: {} };
         for (const input of get("form").querySelectorAll("input[name]")) {
             const [group, key] = input.name.split(".");
             const value = input.type === "checkbox" ? input.checked :
-                (input.type === "number" ? input.valueAsNumber : input.value.split(",").map((v) => Number(v.trim())));
+                (input.type === "number" ? input.valueAsNumber : input.value.split(",").map((v) => v.trim()).filter(Boolean).map(Number));
             if (key) config[group][key] = value;
             else config[group] = value;
         }
