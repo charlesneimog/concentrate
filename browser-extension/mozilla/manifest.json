@@ -1,8 +1,8 @@
 {
     "manifest_version": 2,
     "name": "Concentrate",
-    "version": "0.0.1",
-    "description": "A extension to help you concentrate by sending notifications for distracting websites.",
+    "version": "0.0.2",
+    "description": "Track browser focus and block Instagram, Facebook, and YouTube Shorts while keeping regular YouTube videos available.",
     "browser_action": {
         "default_popup": "static/popup.html",
         "default_icon": {
@@ -10,9 +10,30 @@
         }
     },
     "background": {
-        "scripts": ["background.js"]
+        "scripts": ["blocker.js", "background.js"]
     },
-    "permissions": ["tabs", "storage"],
+    "permissions": [
+        "tabs",
+        "storage",
+        "webRequest",
+        "webRequestBlocking",
+        "webNavigation",
+        "http://localhost/*",
+        "*://*.instagram.com/*",
+        "*://*.facebook.com/*",
+        "*://*.fb.com/*",
+        "*://*.fb.watch/*",
+        "*://*.youtube.com/*"
+    ],
+    "content_scripts": [
+        {
+            "matches": ["*://*.youtube.com/*"],
+            "css": ["youtube-shorts.css"],
+            "run_at": "document_start",
+            "all_frames": true
+        }
+    ],
+    "web_accessible_resources": ["static/blocked.html"],
     "browser_specific_settings": {
         "gecko": {
             "id": "io.concentrate@github.com",

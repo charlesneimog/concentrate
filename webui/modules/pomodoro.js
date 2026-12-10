@@ -116,8 +116,9 @@ export class PomodoroManager {
                 updated_at: nowSec,
             };
 
-            await API.savePomodoroState(payload);
-            this.pomodoro.lastSavedAt = Date.now();
+            const pending = (this.pomodoro.pendingSave || Promise.resolve()).catch(() => {});
+            this.pomodoro.pendingSave = pending.then(() => API.savePomodoroState(payload));
+            await this.pomodoro.pendingSave;
         } catch (e) {
             console.warn("Failed to save pomodoro state", e);
         }
@@ -328,17 +329,17 @@ export class PomodoroManager {
         }
 
         this.updatePomodoroDisplay();
+        if (this.pomodoro.isRunning && !this.pomodoro.isPaused) {
+            this.pomodoro.endsAt = Math.floor(Date.now() / 1000) + this.pomodoro.timeLeft;
+        } else if (this.pomodoro.interval) {
+            clearInterval(this.pomodoro.interval);
+            this.pomodoro.interval = null;
+        }
 
         if (this.pomodoro.isRunning && !this.pomodoro.isPaused && !this.pomodoro.interval) {
             this.pomodoro.interval = setInterval(() => {
-                this.pomodoro.timeLeft--;
-                if (this.pomodoro.timeLeft <= 0) {
-                    this.pomodoroComplete();
-                }
-                const now = Date.now();
-                if (!this.pomodoro.lastSavedAt || now - this.pomodoro.lastSavedAt >= 15000) {
-                    this.savePomodoroStateToServer();
-                }
+                this.pomodoro.timeLeft = Math.max(0, this.pomodoro.endsAt - Math.floor(Date.now() / 1000));
+                if (this.pomodoro.timeLeft === 0) this.pomodoroComplete();
                 this.updatePomodoroDisplay();
             }, 1000);
         }
@@ -419,43 +420,23 @@ export class PomodoroManager {
         this.pomodoro.isRunning = true;
         this.pomodoro.isPaused = false;
 
-        if (this.pomodoro.mode === "focus") {
-            if (this.pomodoro.disabledMonitoring) {
-                this.setMonitoringEnabled(true);
-                this.pomodoro.disabledMonitoring = false;
-            }
-        } else {
-            this.setMonitoringEnabled(false);
-            this.pomodoro.disabledMonitoring = true;
-        }
-
         document.getElementById("pomodoro-start")?.classList.add("hidden");
         document.getElementById("pomodoro-pause")?.classList.remove("hidden");
 
-        if (this.pomodoro.mode === "focus") {
-            this.setMonitoringEnabled(true);
-            this.pomodoro.disabledMonitoring = false;
-        }
-
+        this.pomodoro.endsAt = Math.floor(Date.now() / 1000) + this.pomodoro.timeLeft;
         this.pomodoro.interval = setInterval(() => {
-            this.pomodoro.timeLeft--;
-
-            if (this.pomodoro.timeLeft <= 0) {
-                this.pomodoroComplete();
-            }
-
+            this.pomodoro.timeLeft = Math.max(0, this.pomodoro.endsAt - Math.floor(Date.now() / 1000));
+            if (this.pomodoro.timeLeft === 0) this.pomodoroComplete();
             this.updatePomodoroDisplay();
-
-            const now = Date.now();
-            if (!this.pomodoro.lastSavedAt || now - this.pomodoro.lastSavedAt >= 15000) {
-                this.savePomodoroStateToServer();
-            }
         }, 1000);
 
         this.savePomodoroStateToServer();
     }
 
     pausePomodoro() {
+        if (this.pomodoro.endsAt) {
+            this.pomodoro.timeLeft = Math.max(0, this.pomodoro.endsAt - Math.floor(Date.now() / 1000));
+        }
         this.pomodoro.isPaused = true;
         clearInterval(this.pomodoro.interval);
         this.pomodoro.interval = null;
@@ -505,6 +486,7 @@ export class PomodoroManager {
         clearInterval(this.pomodoro.interval);
         this.pomodoro.isRunning = false;
         this.pomodoro.isPaused = false;
+        this.pomodoro.interval = null;
 
         this.playTimerEndSound();
         this.showPomodoroNotification();
@@ -526,11 +508,6 @@ export class PomodoroManager {
 
         this.updatePomodoroDisplay();
         this.savePomodoroStateToServer();
-
-        if (completedWasFocus) {
-            this.setMonitoringEnabled(false);
-            this.pomodoro.disabledMonitoring = true;
-        }
 
         if (this.pomodoro.autoStartBreaks && this.pomodoro.mode !== "focus") {
             setTimeout(() => {

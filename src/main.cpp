@@ -1,4 +1,5 @@
 #include "concentrate.hpp"
+#include <csignal>
 
 #include <cerrno>
 #include <cstring>
@@ -130,6 +131,17 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
-    Concentrate concentrate(ServerPort, PingEach, log_level);
-    return 0;
+    sigset_t signals;
+    sigemptyset(&signals);
+    sigaddset(&signals, SIGTERM);
+    sigaddset(&signals, SIGINT);
+    pthread_sigmask(SIG_BLOCK, &signals, nullptr);
+
+    try {
+        Concentrate concentrate(ServerPort, PingEach, log_level);
+        return concentrate.Run();
+    } catch (const std::exception &error) {
+        std::cerr << "Concentrate: " << error.what() << '\n';
+        return 1;
+    }
 }

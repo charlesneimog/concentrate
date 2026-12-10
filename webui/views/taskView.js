@@ -39,34 +39,32 @@ export class TaskView {
         );
     }
 
-    async ensureCategoryColors() {
-        if (this.categoryColorMap && Object.keys(this.categoryColorMap).length) return;
-        try {
-            const res = await API.loadAnytypeTasksCategories();
-            if (!res.ok) return;
-            const categories = res.categories || [];
-            categories.forEach((cat) => {
-                if (!cat?.name || !cat?.color) return;
-                this.categoryColorMap[String(cat.name).toLowerCase()] = `var(--anytype-color-tag-${cat.color})`;
-            });
-        } catch (err) {
-            console.warn("Failed to load category colors", err);
-        }
+    invalidateCategoryColors() {
+        this.app.categories = null;
+        this.app.categoryColorMap = {};
     }
 
-    async updateTasksCategories() {
-        const categoriesRes = await API.loadAnytypeTasksCategories();
-        if (!categoriesRes.ok) return;
+    async ensureCategoryColors() {
+        if (this.categories || this.categoriesPending) return this.categoriesPending;
+        this.categoriesPending = API.loadAnytypeTasksCategories().then((res) => {
+            this.categories = res.ok ? res.categories : [];
+            this.categories.forEach((category) => {
+                if (!category?.name || !/^[a-z]+$/.test(category.color)) return;
+                this.categoryColorMap[String(category.name).toLowerCase()] =
+                    "var(--anytype-color-tag-" + category.color + ")";
+            });
+        }).catch(() => { this.categories = []; }).finally(() => { this.categoriesPending = null; });
+        return this.categoriesPending;
+    }
 
-        const days = 1;
-        const percentages = await API.loadFocusCategoryPercentages(days);
-
-        const categories = categoriesRes.categories;
-        this.categoryColorMap = {};
-        categories.forEach((cat) => {
-            if (!cat?.name || !cat?.color) return;
-            this.categoryColorMap[String(cat.name).toLowerCase()] = `var(--anytype-color-tag-${cat.color})`;
-        });
+    async updateTasksCategories(rows) {
+        const percentages = rows || await API.loadFocusCategoryPercentages(1);
+        if (this.categories == null) this.ensureCategoryColors().then(() => this.updateTasksCategories(percentages));
+        const known = new Map((this.categories || []).map((category) => [category.name, category]));
+        for (const row of percentages) {
+            if (!known.has(row.category)) known.set(row.category, { name: row.category, color: "blue" });
+        }
+        const categories = [...known.values()];
         const legend = document.getElementById("tasks-categories");
         if (!legend) return;
 
@@ -80,9 +78,9 @@ export class TaskView {
             <div class="flex items-center gap-2">
                 <span
                     class="w-3 h-3 rounded-full"
-                    style="background-color: var(--anytype-color-tag-${cat.color});"
+                    style="background-color: var(--anytype-color-tag-${/^[a-z]+$/.test(cat.color) ? cat.color : "blue"});"
                 ></span>
-                <span class="text-gray-600 dark:text-gray-400">${cat.name}</span>
+                <span class="text-gray-600 dark:text-gray-400">${this.escapeHtml(cat.name)}</span>
             </div>
             <span class="font-medium text-gray-900 dark:text-white">
                 ${Number(perc).toFixed(2)}%
@@ -208,8 +206,8 @@ export class TaskView {
                 const debug = document.createElement("div");
                 debug.className = "text-[10px] text-gray-500 dark:text-gray-400 flex flex-wrap gap-2";
 
-                const allowedApps = this.normalizeAllowList(task.allowed_app_ids);
-                const allowedTitles = this.normalizeAllowList(task.allowed_titles);
+                const allowedApps = (task.allowed_app_ids || []).filter(Boolean);
+                const allowedTitles = (task.allowed_titles || []).filter(Boolean);
 
                 const allowedChip = document.createElement("span");
                 allowedChip.className =
@@ -223,20 +221,6 @@ export class TaskView {
 
                 debug.appendChild(allowedChip);
                 debug.appendChild(titleChip);
-
-                if (this.lastCurrentFocus) {
-                    const focusAllowed = this.isFocusAllowed(this.lastCurrentFocus, task);
-
-                    const focusChip = document.createElement("span");
-                    focusChip.className = `px-2 py-0.5 rounded border ${
-                        focusAllowed
-                            ? "bg-emerald-50 dark:bg-emerald-900/20 border-emerald-200 dark:border-emerald-700 text-emerald-700 dark:text-emerald-300"
-                            : "bg-rose-50 dark:bg-rose-900/20 border-rose-200 dark:border-rose-700 text-rose-700 dark:text-rose-300"
-                    }`;
-                    focusChip.textContent = focusAllowed ? "Current app: focused" : "Current app: NOT ";
-
-                    debug.appendChild(focusChip);
-                }
 
                 li.appendChild(row);
                 li.appendChild(debug);
@@ -252,18 +236,14 @@ export class TaskView {
                     );
                 }
 
-                if (isCurrent && task.markdown) {
-                    setTimeout(() => {
-                        this.renderTaskMarkdown(task);
-                    }, 0);
-                }
-
                 list.appendChild(li);
             });
 
             section.appendChild(list);
             container.appendChild(section);
         }
+        const current = (tasks || []).find((task) => String(task.id) === String(this.currentTaskId));
+        if (current?.markdown) this.renderTaskMarkdown(current);
     }
 
     renderCurrentTask(tasks) {

@@ -1,3 +1,4 @@
+import { connectLive } from "./live.js";
 import * as Utils from "../utils/helpers.js";
 import * as API from "../api/client.js";
 
@@ -13,30 +14,24 @@ export class StateManager {
             // view + lifecycle
             "setView",
             "isPageActive",
-            "refreshFocusOnly",
             "refreshStatsOnly",
             "refreshAll",
-            "refreshEverything",
-            "handleFocus",
-            "handleBlur",
             "handleKeyDown",
             "initHistoryFilters",
             "setupEventListeners",
-            "startPolling",
+            "startLiveUpdates",
+            "applyLiveSnapshot",
+            "refreshTaskDetail",
             "updateAppVersion",
             "init",
 
             // settings/monitoring
             "setMonitoringEnabled",
-            "loadSettings",
             "loadEvents",
             "loadHistory",
-            "updateServerFocusRules",
 
             // focus/task state
             "setCurrentTaskId",
-            "normalizeAllowList",
-            "isFocusAllowed",
 
             // status rendering
             "renderCurrentStatus",
@@ -62,12 +57,9 @@ export class StateManager {
         });
 
         // Bind handlers (same behavior as before)
-        app.refreshFocusOnly = app.refreshFocusOnly.bind(app);
         app.refreshAll = app.refreshAll.bind(app);
         app.setView = app.setView.bind(app);
         app.handleKeyDown = app.handleKeyDown.bind(app);
-        app.handleFocus = app.handleFocus.bind(app);
-        app.handleBlur = app.handleBlur.bind(app);
 
         app.startTimer = app.startTimer.bind(app);
         app.stopTimer = app.stopTimer.bind(app);
@@ -79,9 +71,12 @@ export class StateManager {
     // ==================== VIEW MANAGEMENT ====================
     setView(view) {
         this.currentView = view;
+        if (view !== "behavior") this._behavior.hide();
 
         const tasksView = document.getElementById("view-tasks");
         const historyView = document.getElementById("view-history");
+        const behaviorView = document.getElementById("view-behavior");
+        if (behaviorView) behaviorView.classList.toggle("hidden", view !== "behavior");
         const pomodoroView = document.getElementById("view-pomodoro");
 
         const tasksAside = document.getElementById("tasks-aside");
@@ -146,9 +141,12 @@ export class StateManager {
         });
 
         if (view === "tasks") {
-            this.refreshAll();
+            if (!this.tasksLoaded) this.refreshAll();
+            else this.refreshStatsOnly();
+        } else if (view === "behavior") {
+            this._behavior.show();
         } else if (view === "history") {
-            this.refreshAll();
+            this.renderHistory();
         } else if (view === "pomodoro") {
             this.updatePomodoroDisplay();
             this.restorePomodoroFromServer();
@@ -158,6 +156,7 @@ export class StateManager {
         let pageTitle = "Focus Dashboard";
         if (view === "tasks") pageTitle = "Focus Dashboard - Tasks";
         else if (view === "pomodoro") pageTitle = "Focus Dashboard - Pomodoro";
+        else if (view === "behavior") pageTitle = "Focus Dashboard - Behavior";
         else if (view === "history") pageTitle = "Focus Dashboard - History";
 
         document.title = pageTitle;
@@ -168,112 +167,50 @@ export class StateManager {
     }
 
     // ==================== CORE REFRESH ====================
-    async refreshFocusOnly() {
-        if (!this.isPageActive()) return;
-        const current = await API.loadCurrent();
-        this.lastCurrentFocus = current;
-        this.renderCurrentStatus(current);
-        this.updateFocusWarning(current, this.lastTasks);
-    }
-
     async refreshStatsOnly() {
-        if (!this.isPageActive()) return;
-        if (this.currentView === "tasks" || this.currentView === "history") {
-            await this.updateDailyFocus();
-            await this.updateHydrationSummary();
-            await this.updateMonitoringSummary();
-            await this.updateTasksCategories();
-        }
+        if (document.hidden || this.currentView !== "tasks") return;
+        if (this.statsPending) return this.statsPending;
+
+        this.statsPending = API.loadDashboard().then((data) => {
+            if (!data || this.currentView !== "tasks" || document.hidden) return;
+            return Promise.allSettled([
+                this.updateDailyFocus(data.focus),
+                this.updateHydrationSummary(data.hydration),
+                this.updateMonitoringSummary(data.monitoring),
+                this.updateDailyActivities(data.recurring, data.daily),
+                this.updateTasksCategories(data.categories),
+            ]);
+        }).catch(console.error).finally(() => { this.statsPending = null; });
+        return this.statsPending;
     }
 
-    async refreshAll() {
-        if (!this.isPageActive()) return;
-
-        if (this.currentView === "history") {
-            const [tasks, current] = await Promise.all([this.loadTasks(), API.loadCurrent()]);
-            this.lastTasks = Array.isArray(tasks) ? tasks : [];
-            this.lastCurrentFocus = current;
-            await this.updateHydrationSummary();
-            this.renderHistory();
+    async refreshAll({ syncTasks = false } = {}) {
+        if (!syncTasks && this.currentView === "history") {
+            await this.renderHistory();
             return;
         }
-
-        const tasks = await this.loadTasks();
-        const current = await API.loadCurrent();
-
-        this.lastTasks = Array.isArray(tasks) ? tasks : [];
-        this.lastCurrentFocus = current;
-
-        this.renderTasks(tasks);
-        this.updateAnytypeWarning();
-        this.renderCurrentStatus(current);
-        this.renderCurrentTask(tasks);
-        this.updateFocusWarning(current, tasks);
-
-        await this.updateDailyFocus();
-        await this.updateHydrationSummary();
-        await this.updateMonitoringSummary();
-        await this.updateDailyActivities();
-        await this.updateTasksCategories();
-    }
-
-    async refreshEverything() {
-        if (!this.isPageActive()) return;
-        const tasks = await this.loadTasks();
-        const current = await API.loadCurrent();
-
-        this.lastTasks = Array.isArray(tasks) ? tasks : [];
-        this.lastCurrentFocus = current;
-
-        this.renderTasks(tasks);
-        this.updateAnytypeWarning();
-        this.renderCurrentStatus(current);
-        this.renderCurrentTask(tasks);
-        this.updateFocusWarning(current, tasks);
-
-        await this.updateDailyFocus();
-        await this.updateHydrationSummary();
-        await this.updateMonitoringSummary();
-        this.renderHistory();
-        this.updateDailyActivities();
-    }
-
-    // ==================== SETTINGS / MONITORING ====================
-    async setMonitoringEnabled(enabled) {
-        const desired = !!enabled;
-        if (this.monitoringEnabled === desired) return;
-
-        try {
-            await API.setMonitoringEnabled(desired);
-
-            this.monitoringEnabled = desired;
-            const toggle = document.getElementById("monitoring-toggle");
-            if (toggle) toggle.checked = this.monitoringEnabled;
-
-            this.renderCurrentStatus(this.lastCurrentFocus);
-        } catch (err) {
-            console.error("Failed to toggle monitoring", err);
-            const toggle = document.getElementById("monitoring-toggle");
-            if (toggle) toggle.checked = this.monitoringEnabled;
+        if (!syncTasks && this.currentView !== "tasks") return;
+        if (this.tasksPending) {
+            if (!syncTasks) return this.tasksPending;
+            await this.tasksPending;
         }
+
+        this.tasksPending = (async () => {
+            const stats = this.refreshStatsOnly();
+            const tasks = await this.loadTasks();
+            if (!this.anytypeError) this.lastTasks = tasks;
+            this.tasksLoaded = !this.anytypeError;
+            this.renderTasks(this.lastTasks);
+            this.renderCurrentTask(this.lastTasks);
+            this.updateAnytypeWarning();
+            Promise.allSettled([this.refreshTaskDetail(), stats]);
+            return { count: tasks.length, error: this.anytypeError };
+        })().finally(() => { this.tasksPending = null; });
+        return this.tasksPending;
     }
 
-    async loadSettings() {
-        try {
-            const data = await API.loadSettings();
-            if (!data) return;
-
-            this.monitoringEnabled = data.monitoring_enabled;
-            const toggle = document.getElementById("monitoring-toggle");
-            if (toggle) {
-                toggle.checked = this.monitoringEnabled;
-            }
-            if (data.current_task_id) {
-                this.setCurrentTaskId(data.current_task_id);
-            }
-        } catch (err) {
-            console.error("Failed to load settings", err);
-        }
+    async setMonitoringEnabled(enabled, privacyPause) {
+        await API.setMonitoringEnabled(enabled, privacyPause);
     }
 
     async loadEvents() {
@@ -284,63 +221,32 @@ export class StateManager {
         return await API.loadHistoryRaw();
     }
 
-    async updateServerFocusRules(task) {
-        try {
-            await API.updateServerFocusRules(task);
-        } catch (err) {
-            console.warn("Failed to update focus rules", err);
-        }
-    }
-
-    // ==================== TASK / FOCUS STATE ====================
     async setCurrentTaskId(taskId) {
-        this.currentTaskId = taskId ? String(taskId) : null;
+        const res = await API.setCurrentTaskOnServer(taskId ? String(taskId) : "");
+        if (!res.ok) throw new Error("Could not select this task.");
+    }
 
-        if (this.currentTaskId) {
-            localStorage.setItem("currentTaskId", this.currentTaskId);
-        } else {
-            localStorage.removeItem("currentTaskId");
-        }
-
+    async refreshTaskDetail() {
+        const id = this.currentTaskId;
+        const version = this.liveSnapshot?.task_version;
+        if (version == null) return;
+        if (!id || this.taskDetailVersion === version || this.currentView !== "tasks") return;
+        if (this.taskDetailPending === version) return;
+        this.taskDetailPending = version;
         try {
-            if (this.currentTaskId) {
-                const response = await API.setCurrentTaskOnServer(this.currentTaskId);
-                if (!response.ok) {
-                    const text = await response.text();
-                    console.error("[CLIENT] Failed to set current task:", text);
-                }
-            }
-        } catch (err) {
-            console.error("[CLIENT] Error sending task to server:", err);
+            const detail = await API.loadAnytypeTask(id);
+            if (!detail || this.currentTaskId !== id || this.liveSnapshot?.task_version !== version) return;
+            this.taskDetailVersion = version;
+            const index = this.lastTasks.findIndex((task) => String(task.id) === id);
+            if (index < 0) this.lastTasks = [...this.lastTasks, detail];
+            else this.lastTasks[index] = { ...this.lastTasks[index], ...detail,
+                category: this.lastTasks[index].category ?? detail.category,
+                priority: this.lastTasks[index].priority ?? detail.priority };
+            this.renderTasks(this.lastTasks);
+            this.renderCurrentTask(this.lastTasks);
+        } finally {
+            if (this.taskDetailPending === version) this.taskDetailPending = null;
         }
-
-        this.renderTasks(this.lastTasks);
-        this.renderCurrentTask(this.lastTasks);
-        this.updateFocusWarning(null, this.lastTasks);
-    }
-
-    normalizeAllowList(list) {
-        return (Array.isArray(list) ? list : []).map((item) => String(item || "").trim()).filter(Boolean);
-    }
-
-    isFocusAllowed(current, task) {
-        if (!current || !task) return true;
-        const appId = String(current.app_id || "").trim();
-        const title = String(current.title || "").trim();
-
-        const allowedApps = this.normalizeAllowList(task.allowed_app_ids);
-        const allowedTitles = this.normalizeAllowList(task.allowed_titles);
-
-        const appMatch =
-            allowedApps.length > 0 && allowedApps.some((allowed) => allowed.toLowerCase() === appId.toLowerCase());
-        const titleMatch =
-            allowedTitles.length > 0 &&
-            allowedTitles.some((allowed) => title.toLowerCase().includes(allowed.toLowerCase()));
-
-        if (!allowedApps.length && !allowedTitles.length) return true;
-        if (allowedApps.length && allowedTitles.length) return appMatch || titleMatch;
-        if (allowedApps.length) return appMatch;
-        return titleMatch;
     }
 
     // ==================== STATUS RENDERING ====================
@@ -364,10 +270,13 @@ export class StateManager {
         }
 
         if (!current) {
+            const messages = { no_window: "No focused window", inactive: "Inactive", locked: "Screen locked",
+                suspended: "Suspended", break: "Pomodoro break", ipc_unavailable: "Window information unavailable" };
+            const label = messages[this.liveSnapshot?.behavior?.status] || "Waiting for activity";
             if (statusText) {
-                statusText.textContent = "Idle";
+                statusText.textContent = label;
             } else {
-                status.textContent = "Idle";
+                status.textContent = label;
             }
             if (activeDot) activeDot.classList.toggle("hidden", true);
             if (idleDot) idleDot.classList.toggle("hidden", false);
@@ -385,79 +294,20 @@ export class StateManager {
         }
     }
 
-    updateFocusWarning(current, tasks) {
+    updateFocusWarning(current) {
         const warning = document.getElementById("focus-warning");
         if (!warning) return;
-        const activeDot = document.getElementById("activity-indicator-active");
-        const activePing = activeDot?.querySelector(".animate-ping");
-        const activeCore = activeDot?.querySelector(".relative.inline-flex");
-        const task = Array.isArray(tasks) ? tasks.find((t) => String(t.id) === String(this.currentTaskId)) : null;
-        if (!current || !task) {
-            warning.classList.add("hidden");
-            if (activePing) {
-                activePing.classList.remove("bg-red-400");
-                activePing.classList.add("bg-emerald-400");
-            }
-            if (activeCore) {
-                activeCore.classList.remove("bg-red-500");
-                activeCore.classList.add("bg-emerald-500");
-            }
-            this.lastFocusWarningKey = "";
-            this.amIFocused = true;
-            return;
-        }
-
-        const allowed = this.isFocusAllowed(current, task);
-        if (allowed) {
-            warning.textContent = "Focused";
-            warning.classList.remove("hidden");
-            warning.classList.remove(
-                "bg-rose-100",
-                "text-rose-700",
-                "dark:bg-rose-900/40",
-                "dark:text-rose-300",
-                "bg-red-100",
-                "text-red-700",
-                "dark:bg-red-900/40",
-                "dark:text-red-300",
-            );
-            warning.classList.add(
-                "bg-emerald-100",
-                "text-emerald-700",
-                "dark:bg-emerald-900/40",
-                "dark:text-emerald-300",
-            );
-            if (activePing) {
-                activePing.classList.remove("bg-red-400");
-                activePing.classList.add("bg-emerald-400");
-            }
-            if (activeCore) {
-                activeCore.classList.remove("bg-red-500");
-                activeCore.classList.add("bg-emerald-500");
-            }
-            this.lastFocusWarningKey = "";
-            this.amIFocused = true;
-            return;
-        }
-
-        warning.classList.remove("hidden");
-        warning.textContent = "Not focused";
-        warning.classList.remove(
-            "bg-emerald-100",
-            "text-emerald-700",
-            "dark:bg-emerald-900/40",
-            "dark:text-emerald-300",
-        );
-        warning.classList.add("bg-red-100", "text-red-700", "dark:bg-red-900/40", "dark:text-red-300");
-        if (activePing) {
-            activePing.classList.remove("bg-emerald-400");
-            activePing.classList.add("bg-red-400");
-        }
-        if (activeCore) {
-            activeCore.classList.remove("bg-emerald-500");
-            activeCore.classList.add("bg-red-500");
-        }
-        this.amIFocused = false;
+        const labels = { 1: "Task aligned", 2: "Away from task", 5: "Uncertain" };
+        const state = current?.focus_state;
+        const label = labels[state] || "";
+        const classes = {
+            1: "bg-emerald-100 text-emerald-700 dark:bg-emerald-900/40 dark:text-emerald-300",
+            2: "bg-red-100 text-red-700 dark:bg-red-900/40 dark:text-red-300",
+            5: "bg-gray-100 text-gray-700 dark:bg-gray-700 dark:text-gray-200",
+        };
+        warning.textContent = label;
+        warning.className = label ? "inline-flex items-center rounded-full px-2 py-0.5 text-xs font-semibold mr-2 " + classes[state] : "hidden";
+        this.amIFocused = state === 1;
     }
 
     // ==================== TIMER METHODS ====================
@@ -616,17 +466,6 @@ export class StateManager {
     }
 
     // ==================== EVENT HANDLERS ====================
-    handleFocus() {
-        if (!this.wasFocused) {
-            this.refreshAll();
-        }
-        this.wasFocused = true;
-    }
-
-    handleBlur() {
-        this.wasFocused = false;
-    }
-
     handleKeyDown(event) {
         if (event.key === "Enter") {
             event.preventDefault();
@@ -670,31 +509,14 @@ export class StateManager {
 
             if (!task) return;
 
-            const isCurrentlySelected = this.currentTaskId && String(taskId) === String(this.currentTaskId);
-
-            document.querySelectorAll(".task-markdown-container").forEach((container) => {
-                container.remove();
-            });
-
-            if (isCurrentlySelected) {
-                await this.setCurrentTaskId(null);
-                await this.updateServerFocusRules(null);
-            } else {
-                await this.setCurrentTaskId(taskId);
-                await this.updateServerFocusRules(task);
-                setTimeout(() => {
-                    this.renderTaskMarkdown(task);
-                }, 0);
-            }
-
+            button.disabled = true;
             try {
-                const res = await API.setCurrentTaskOnServer(taskId);
-                if (!res.ok) {
-                    const text = await res.text();
-                    console.warn("Failed to update current task on server:", text);
-                }
+                await this.setCurrentTaskId(this.currentTaskId === taskId ? null : taskId);
             } catch (error) {
-                console.error("Error updating current task on server:", error);
+                this.anytypeError = error.message;
+                this.updateAnytypeWarning();
+            } finally {
+                button.disabled = false;
             }
         });
 
@@ -704,11 +526,6 @@ export class StateManager {
                 const view = link.dataset.view || "tasks";
                 this.setView(view);
             });
-        });
-
-        document.getElementById("history-filter-month")?.addEventListener("click", () => {
-            window.historyFilterMode = "month";
-            this.refreshAll();
         });
 
         document.getElementById("history-export")?.addEventListener("click", async () => {
@@ -803,21 +620,14 @@ export class StateManager {
             });
         });
 
-        document.getElementById("monitoring-toggle")?.addEventListener("change", async (e) => {
-            const enabled = e.target.checked;
+        document.getElementById("monitoring-toggle")?.addEventListener("change", async (event) => {
             try {
-                await API.setMonitoringEnabled(enabled);
-                this.monitoringEnabled = enabled;
-                this.renderCurrentStatus(this.lastCurrentFocus);
-                await this.updateMonitoringSummary();
-            } catch (err) {
-                console.error("Failed to toggle monitoring", err);
-                e.target.checked = this.monitoringEnabled;
+                await this.setMonitoringEnabled(event.target.checked);
+            } catch (error) {
+                event.target.checked = this.monitoringEnabled;
+                console.error(error);
             }
         });
-
-        window.addEventListener("focus", this.handleFocus);
-        window.addEventListener("blur", this.handleBlur);
 
         const openBtn = document.getElementById("daily-config-open");
         const modal = document.getElementById("daily-config-modal");
@@ -870,32 +680,52 @@ export class StateManager {
         }
     }
 
-    startPolling() {
-        setInterval(() => {
-            const active = this.isPageActive();
-            if (!active) {
-                this.lastPageActive = false;
-                return;
-            }
+    startLiveUpdates() {
+        connectLive(this.applyLiveSnapshot, (connected) => this._behavior.setConnected(connected));
+    }
 
-            if (!this.lastPageActive) {
-                this.lastPageActive = true;
-                if (this.currentView === "tasks") {
-                    this.refreshAll();
-                }
-                return;
-            }
-
+    applyLiveSnapshot(snapshot) {
+        if (!snapshot?.behavior) return;
+        const old = this.liveSnapshot;
+        this.liveSnapshot = snapshot;
+        this.monitoringEnabled = snapshot.monitoring_enabled;
+        const toggle = document.getElementById("monitoring-toggle");
+        if (toggle) {
+            toggle.checked = this.monitoringEnabled;
+            toggle.disabled = snapshot.monitoring_mode === "privacy_pause";
+        }
+        const current = snapshot.current?.app_id || snapshot.current?.title ? snapshot.current : null;
+        if (!old || old.monitoring_mode !== snapshot.monitoring_mode ||
+            old.behavior?.status !== snapshot.behavior.status ||
+            JSON.stringify(old.current) !== JSON.stringify(snapshot.current)) {
+            this.lastCurrentFocus = current;
+            this.renderCurrentStatus(current);
+            this.updateFocusWarning(current);
+        }
+        const id = snapshot.task_id || null;
+        if (this.currentTaskId !== id) {
+            this.currentTaskId = id;
+            this.taskDetailVersion = null;
             if (this.currentView === "tasks") {
-                this.refreshFocusOnly();
+                this.renderTasks(this.lastTasks);
+                this.renderCurrentTask(this.lastTasks);
             }
-        }, 1000);
-
-        setInterval(() => {
-            const active = this.isPageActive();
-            if (!active) return;
-            this.refreshStatsOnly();
-        }, 60000);
+        }
+        if (old?.task_error !== snapshot.task_error) this.updateAnytypeWarning();
+        if (old?.task_version !== snapshot.task_version) this.refreshTaskDetail().catch(console.error);
+        if (old?.data_version !== snapshot.data_version && !this.statsTimer &&
+            this.currentView === "tasks" && !this.tasksPending) {
+            // Coalesce bursts of short activity intervals before refreshing the historical totals.
+            this.statsTimer = setTimeout(() => {
+                this.statsTimer = null;
+                this.refreshStatsOnly();
+            }, old ? 5000 : 250);
+        }
+        if (old && old.pomodoro_version !== snapshot.pomodoro_version && this.currentView === "pomodoro") {
+            Promise.resolve(this.pomodoro.pendingSave).catch(() => {}).then(() => this.restorePomodoroFromServer());
+            this.refreshPomodoroTodayStats();
+        }
+        this._behavior.update(snapshot, old);
     }
 
     async updateAppVersion() {
@@ -926,16 +756,8 @@ export class StateManager {
         this.setupTokenInput(document.getElementById("emailAppIds"));
         this.setupTokenInput(document.getElementById("emailAppTitles"));
 
+        this.initHistoryFilters();
         this.setView("tasks");
-
-        this.refreshEverything();
-
-        this.loadSettings();
-
-        this.startPolling();
-
-        this.refreshStatsOnly();
-
-        this.refreshAll();
+        this.startLiveUpdates();
     }
 }

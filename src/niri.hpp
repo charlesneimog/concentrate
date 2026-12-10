@@ -34,8 +34,7 @@ class NiriIPC {
     // Event stream connection (long-lived).
     bool StartEventStream(std::function<void(const nlohmann::json &event)> callback,
                           std::vector<std::string> only_events,
-                          std::chrono::milliseconds reconnect_delay =
-                              std::chrono::milliseconds(1000));
+                          std::function<void()> on_disconnect = {});
     void StopEventStream();
     bool IsEventStreamRunning() const;
 
@@ -44,8 +43,6 @@ class NiriIPC {
     bool ConnectFd(int &fd);
     static void CloseFd(int &fd);
     bool SendAll(int fd, const void *data, std::size_t size);
-    bool ReadLine(int fd, std::string &out_line, std::string &buffer,
-                  std::chrono::milliseconds timeout);
     static bool HasAnyOfKeys(const nlohmann::json &j, const std::vector<std::string> &keys);
 
   private:
@@ -57,4 +54,5 @@ class NiriIPC {
     std::atomic<bool> m_StopStream{false};
     std::thread m_StreamThread;
     int m_StreamFd = -1;
+    int m_StreamCancel = -1;
 };

@@ -169,3 +169,89 @@
  *│           Dynamic Colors            │
  *╰─────────────────────────────────────╯
 */
+
+.behavior-view {
+    padding: clamp(1rem, 3vw, 2rem);
+    font-size: .875rem;
+    --behavior-border: #e2e8f0;
+    --behavior-card: #fff;
+    --behavior-muted: #526179;
+    --behavior-track: #e6ebf3;
+}
+@media (prefers-color-scheme: dark) {
+    .behavior-view {
+        --behavior-border: #374151;
+        --behavior-card: #1f2937;
+        --behavior-muted: #bac4d4;
+        --behavior-track: #374151;
+    }
+}
+.behavior-header, .behavior-heading, .behavior-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: .75rem;
+}
+.behavior-actions { justify-content: flex-start; }
+.behavior-muted { color: var(--behavior-muted); }
+.behavior-metrics, .behavior-grid {
+    display: grid;
+    gap: 1rem;
+    margin-block: 1rem;
+}
+.behavior-metrics { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.behavior-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; }
+.behavior-metrics > div, .behavior-card {
+    background: var(--behavior-card);
+    border: 1px solid var(--behavior-border);
+    border-radius: .85rem;
+    padding: 1rem;
+    min-width: 0;
+}
+.behavior-metrics span { display: block; color: var(--behavior-muted); margin-bottom: .3rem; }
+.behavior-metrics strong { font-size: clamp(1rem, 2vw, 1.35rem); }
+.behavior-card h3, .behavior-card summary { font-size: 1rem; font-weight: 650; }
+.behavior-card p { margin-block: .5rem; }
+.behavior-wide { grid-column: 1 / -1; }
+.behavior-view select, .behavior-view input:not([type="checkbox"]), .behavior-button {
+    border: 1px solid var(--behavior-border);
+    background: var(--behavior-card);
+    color: inherit;
+    padding: .35rem .55rem;
+    border-radius: .4rem;
+}
+.behavior-button, .behavior-card summary { cursor: pointer; }
+.behavior-button:hover { border-color: #3b82f6; }
+.behavior-primary { background: #1d4ed8; color: #fff; border-color: #1d4ed8; }
+.behavior-danger { color: #c24135; }
+.behavior-view :is(button, input, select, summary):focus-visible { outline: 2px solid #3b82f6; outline-offset: 2px; }
+.behavior-details { display: grid; grid-template-columns: 1fr auto; gap: .35rem 1rem; margin-top: .75rem; }
+.behavior-details dd { text-align: right; font-variant-numeric: tabular-nums; }
+.behavior-graph { width: 100%; height: 12rem; margin-top: .5rem; }
+.behavior-scroll { overflow-x: auto; }
+.behavior-table { width: 100%; border-collapse: collapse; white-space: nowrap; }
+.behavior-table :is(th, td) {
+    padding: .38rem .55rem;
+    border-bottom: 1px solid var(--behavior-border);
+    text-align: left;
+    font-variant-numeric: tabular-nums;
+}
+.behavior-table tbody th { font-weight: 500; }
+.behavior-timeline { position: relative; height: 1.5rem; background: var(--behavior-track); border-radius: .3rem; overflow: hidden; margin-top: .75rem; }
+.behavior-timeline span { position: absolute; height: 100%; }
+.behavior-week { display: grid; gap: .25rem; }
+.behavior-day { display: grid; grid-template-columns: 5.5rem 1fr auto; gap: .6rem; align-items: center; }
+.behavior-day-bar { display: flex; height: .65rem; border-radius: .2rem; overflow: hidden; background: var(--behavior-track); }
+.behavior-legend { display: flex; flex-wrap: wrap; gap: .25rem .9rem; margin-block: .5rem; }
+.behavior-legend span { display: inline-flex; align-items: center; gap: .35rem; }
+.behavior-legend i { width: .65rem; height: .65rem; border-radius: .15rem; }
+#behavior-form { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1rem; margin-top: .75rem; }
+#behavior-form fieldset { border: 1px solid var(--behavior-border); border-radius: .5rem; padding: .6rem .75rem; }
+#behavior-form legend { font-weight: 600; padding-inline: .25rem; }
+#behavior-form label { display: flex; align-items: center; gap: .5rem; margin-bottom: .4rem; }
+#behavior-form input:not([type="checkbox"]) { margin-left: auto; width: 7rem; max-width: 50%; }
+#behavior-form .behavior-actions { grid-column: 1 / -1; }
+@media (max-width: 68rem) { .behavior-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 64rem) { .behavior-grid { grid-template-columns: 1fr; } }
+@media (max-width: 48rem) { #behavior-form { grid-template-columns: 1fr; } }

@@ -40,7 +40,8 @@ FocusedWindow Window::GetFocusedWindow() {
     return {};
 }
 
-bool Window::StartEventStream(const std::function<void()> &on_relevant_event) {
+bool Window::StartEventStream(const std::function<void()> &on_relevant_event,
+                              const std::function<void()> &on_disconnect) {
     if (m_WM == NIRI) {
         if (!m_Niri.IsAvailable()) {
             return false;
@@ -60,7 +61,7 @@ bool Window::StartEventStream(const std::function<void()> &on_relevant_event) {
                     on_relevant_event();
                 }
             },
-            only);
+            only, on_disconnect);
     }
 
     if (m_WM == HYPRLAND) {
@@ -83,7 +84,7 @@ bool Window::StartEventStream(const std::function<void()> &on_relevant_event) {
                     on_relevant_event();
                 }
             },
-            only);
+            only, on_disconnect);
     }
 
     return false;
@@ -139,13 +140,13 @@ FocusedWindow Window::GetNiriFocusedWindow() {
 
     // FocusedWindow can be null
     if (fw.is_null()) {
-        spdlog::debug("No focused window");
+        focus.status = WindowStatus::NoWindow;
         return focus;
     }
 
     // ---- Extract fields ----
     if (fw.contains("id") && fw["id"].is_number_integer()) {
-        focus.window_id = fw["id"].get<int>();
+        focus.window_id = fw["id"].get<std::int64_t>();
     }
 
     if (fw.contains("title") && fw["title"].is_string()) {
@@ -160,21 +161,11 @@ FocusedWindow Window::GetNiriFocusedWindow() {
         fw.contains("is_focused") && fw["is_focused"].is_boolean() && fw["is_focused"].get<bool>();
 
     focus.valid = (focus.window_id != -1 && is_focused);
+    if (focus.valid) focus.status = WindowStatus::Focused;
     return focus;
 }
 
 // ─────────────────────────────────────
 FocusedWindow Window::GetHyprlandFocusedWindow() {
-    FocusedWindow focus;
-
-    const auto ct = m_Hypr.GetActiveClassAndTitle();
-    if (!ct.has_value()) {
-        spdlog::debug("No response from Hyprland IPC (active window)");
-        return focus;
-    }
-
-    focus.app_id = ct->first;
-    focus.title = ct->second;
-    focus.valid = (!focus.app_id.empty() || !focus.title.empty());
-    return focus;
+    return m_Hypr.GetFocusedWindow();
 }

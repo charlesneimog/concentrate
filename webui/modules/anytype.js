@@ -17,6 +17,7 @@ export class AnytypeManager {
             "saveAnytypeSpace",
             "saveAnytypeConfig",
             "refreshAnytypeCache",
+            "reportAnytypeSync",
         ];
         methods.forEach((name) => {
             app[name] = this[name].bind(app);
@@ -99,8 +100,9 @@ export class AnytypeManager {
             warning.textContent = "Anytype API is not configured. Open settings to connect.";
             warning.classList.remove("hidden");
         } else {
-            warning.textContent = "";
-            warning.classList.add("hidden");
+            const message = this.liveSnapshot?.task_error || this.anytypeError || "";
+            warning.textContent = message;
+            warning.classList.toggle("hidden", !message);
         }
     }
 
@@ -217,7 +219,9 @@ export class AnytypeManager {
                 return;
             }
             this.renderAnytypeSpaces(spaces);
-            this.setAnytypeStatus(spaces.length ? "Spaces loaded." : "No spaces found.");
+            const message = spaces.length ? "Select a space, then save the selection." :
+                "This key has no available spaces. Check its space grant in Anytype.";
+            this.setAnytypeStatus(message);
         } catch (err) {
             console.error("Failed to load Anytype spaces", err);
             this.setAnytypeStatus("Failed to load spaces.");
@@ -225,13 +229,27 @@ export class AnytypeManager {
         }
     }
 
+    async reportAnytypeSync(prefix) {
+        const operation = await this.refreshAll({ syncTasks: true });
+        if (operation?.error) {
+            this.setAnytypeStatus(prefix + " Could not load tasks. " + operation.error);
+        } else if (operation?.count === 0) {
+            this.setAnytypeStatus(prefix + " No unfinished tasks found.");
+        } else {
+            const count = operation?.count || 0;
+            this.setAnytypeStatus(prefix + " " + count + " unfinished " + (count === 1 ? "task" : "tasks") + " loaded.");
+        }
+        return operation;
+    }
+
     async saveAnytypeSpace() {
-        const select = document.getElementById("anytype-space-select");
-        const spaceId = select?.value || "";
+        const spaceId = document.getElementById("anytype-space-select")?.value || "";
         if (!spaceId) {
             this.setAnytypeStatus("Select a space first.");
             return;
         }
+        const button = document.getElementById("anytype-space-save");
+        if (button) button.disabled = true;
         this.setAnytypeStatus("Saving space…");
         try {
             const { ok, errorText } = await API.saveAnytypeSpace(spaceId);
@@ -239,11 +257,15 @@ export class AnytypeManager {
                 this.setAnytypeStatus(errorText || "Failed to save space.");
                 return;
             }
-            this.setAnytypeStatus("Space saved. Syncing tasks…");
-            await this.refreshAll();
-        } catch (err) {
-            console.error("Failed to save Anytype space", err);
-            this.setAnytypeStatus("Failed to save space.");
+            this.setAnytypeStatus("Space saved. Loading unfinished tasks…");
+            this._taskView.invalidateCategoryColors();
+            this.lastTasks = [];
+            this.tasksLoaded = false;
+            await this.reportAnytypeSync("Space saved.");
+        } catch (error) {
+            this.setAnytypeStatus(error.message || "Could not save and sync the Anytype space.");
+        } finally {
+            if (button) button.disabled = false;
         }
     }
 
@@ -267,12 +289,10 @@ export class AnytypeManager {
                 if (status) status.textContent = errorText || "Failed to save settings.";
                 return;
             }
-            if (status) status.textContent = "Saved.";
             if (apiKeyEl) apiKeyEl.value = "";
             if (spaceIdEl) spaceIdEl.value = "";
-            this.updateAnytypeWarning();
-            await this.refreshAll();
-            this.closeAnytypeConfigModal();
+            this._taskView.invalidateCategoryColors();
+            await this.reportAnytypeSync("Settings saved.");
         } catch (err) {
             console.error("Failed to save Anytype config", err);
             if (status) status.textContent = "Failed to save settings.";
@@ -288,8 +308,8 @@ export class AnytypeManager {
                 if (status) status.textContent = errorText || "Failed to update.";
                 return;
             }
-            if (status) status.textContent = "Updated.";
-            await this.refreshAll();
+            this._taskView.invalidateCategoryColors();
+            await this.reportAnytypeSync("Anytype updated.");
         } catch (err) {
             console.error("Failed to refresh Anytype cache", err);
             if (status) status.textContent = "Failed to update.";

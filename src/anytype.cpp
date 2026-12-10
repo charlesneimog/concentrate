@@ -1,525 +1,422 @@
 #include "anytype.hpp"
 
+#include <algorithm>
+#include <array>
+#include <cctype>
 #include <unordered_set>
 
-// ─────────────────────────────────────
-Anytype::Anytype() {
-    m_Secrets = Secrets();
+using Json = nlohmann::json;
+using namespace std::chrono_literals;
 
-    const char *BASE_URL = "http://localhost:31009";
-    const char *API_VERSION = "2025-11-08";
-    httplib::Client client(BASE_URL);
-    client.set_default_headers({
-        {"Anytype-Version", API_VERSION},
-        {"Content-Type", "application/json"},
-    });
+namespace {
+const Json nullValue;
 
-    client.set_connection_timeout(3, 0);
-    client.set_read_timeout(30, 0);
-    client.set_write_timeout(30, 0);
+std::string String(const Json &value) {
+    return value.is_string() ? value.get<std::string>() : std::string{};
+}
 
-    int Attemps = 0;
-    while (true) {
-        Attemps++;
-        if (auto res = client.Get("/")) {
-            spdlog::info("Serving on: http://localhost:31009");
-            break;
-        } else {
-            spdlog::warn("Waiting for Anytype Server...");
-        }
-        std::this_thread::sleep_for(std::chrono::seconds(2));
-        if (Attemps > 15) {
-            spdlog::error("Waited too long for the Anytype Server. Exiting...");
-            exit(1);
-        }
+const Json &Field(const Json &object, const std::string &key) {
+    const auto it = object.find(key);
+    return it == object.end() ? nullValue : *it;
+}
+
+std::string PathPart(const std::string &id) {
+    // Full space IDs have a dot, and object IDs are opaque URL segments.
+    if (id.empty() || id == "." || id == ".." || id.size() > 512 ||
+        !std::ranges::all_of(id, [](unsigned char c) {
+            return std::isalnum(c) || c == '.' || c == '_' || c == '-';
+        })) {
+        throw AnytypeError(400, "Invalid Anytype object or space ID.");
     }
+    return id;
+}
+
+std::string BlockMarkdown(const Json &blocks) {
+    std::string markdown;
+    if (!blocks.is_array()) return markdown;
+    for (const auto &block : blocks) {
+        const auto text = String(Field(block, "text"));
+        if (text.empty()) continue;
+        const auto type = String(Field(block, "type"));
+        const auto &depth = Field(block, "indent");
+        const int indent = depth.is_number_integer() ? std::clamp(depth.get<int>(), 0, 12) : 0;
+        std::string line(indent * 2, ' ');
+        if (type.starts_with("heading_") && type.size() == 9 &&
+            type.back() >= '1' && type.back() <= '6') {
+            line += std::string(type.back() - '0', '#') + " ";
+        } else if (type == "bulleted_list_item") {
+            line += "- ";
+        } else if (type == "numbered_list_item") {
+            line += "1. ";
+        } else if (type == "todo") {
+            line += Field(block, "checked") == true ? "- [x] " : "- [ ] ";
+        } else if (type == "quote") {
+            line += "> ";
+        } else if (type == "code") {
+            line += "~~~" + String(Field(block, "language")) + "\n";
+        }
+        line += text;
+        if (type == "code") line += "\n~~~";
+        markdown += line + "\n";
+    }
+    return markdown;
+}
 }
 
 // ─────────────────────────────────────
-Anytype::~Anytype() {}
+Anytype::Anytype(const std::string &endpoint, LoadSecret load, SaveSecret save)
+    : m_Load(std::move(load)), m_Save(std::move(save)), m_Client(endpoint) {
+    if (!m_Load) m_Load = [this](const std::string &key) { return m_Secrets.LoadSecret(key); };
+    if (!m_Save)
+        m_Save = [this](const std::string &key, const std::string &value) {
+            return m_Secrets.SaveSecret(key, value);
+        };
+    m_Client.set_connection_timeout(1, 0);
+    m_Client.set_read_timeout(3, 0);
+    m_Client.set_write_timeout(2, 0);
+    m_Client.set_max_timeout(5s);
+    m_Client.set_keep_alive(true);
+}
 
 // ─────────────────────────────────────
+Json Anytype::Request(const std::string &path, const std::string &key, const Json *body) {
+    httplib::Headers headers{{"Accept", "application/json"}};
+    if (!key.empty()) headers.emplace("Authorization", "Bearer " + key);
+    std::string response;
+    const auto receive = [&](const char *data, size_t bytes) {
+        if (bytes > 12 * 1024 * 1024 - response.size()) return false;
+        response.append(data, bytes);
+        return true;
+    };
+    const auto result = body
+        ? m_Client.Post(path, headers, body->dump(), "application/json", receive)
+        : m_Client.Get(path, headers, receive);
+    if (!result) throw AnytypeError(503, "Anytype is unavailable at its local API.");
+    auto payload = Json::parse(response, nullptr, false);
+    const int status = result->status;
+    if (status >= 200 && status < 300 && payload.is_object()) return payload;
+
+    if ((status == 404 || status == 405) &&
+        (path.starts_with("/v2/auth/") || !payload.is_object())) {
+        throw AnytypeError(501, "This Anytype build does not expose API v2.");
+    }
+    if (status == 401 && !key.empty()) {
+        Invalidate();
+        throw AnytypeError(401, "Anytype rejected the API key. Pair again in settings.");
+    }
+    if (status == 403) {
+        throw AnytypeError(403, path.starts_with("/v2/auth/")
+                                    ? "Anytype did not approve this authentication request."
+                                    : "The Anytype key does not grant access to this space.");
+    }
+    if (status >= 200 && status < 300)
+        throw AnytypeError(502, "Anytype returned an invalid v2 response.");
+
+    // Error messages can quote request values. Use only recognized codes, never echo a body.
+    const auto code = String(Field(payload, "code"));
+    if (status == 429) throw AnytypeError(status, "Anytype is rate limiting requests. Try again later.");
+    if (status == 404) throw AnytypeError(status, "The requested Anytype item was not found.");
+    if (code == "invalid_code" || (status == 400 && path == "/v2/auth/api_keys"))
+        throw AnytypeError(status, "Anytype rejected the pairing code or the challenge expired.");
+    throw AnytypeError(status, "Anytype v2 request failed (HTTP " + std::to_string(status) + ").");
+}
+
+void Anytype::Invalidate() {
+    m_ValidatedKey.clear();
+    m_Identity = {};
+    m_SchemaPath.clear();
+    m_Options.clear();
+    m_TaskPath.clear();
+    m_Tasks = {};
+}
+
+Json Anytype::ValidateKey(const std::string &key) {
+    if (key.empty()) throw AnytypeError(400, "Missing Anytype API key or space ID.");
+    const auto now = std::chrono::steady_clock::now();
+    if (key == m_ValidatedKey && now - m_ValidatedAt < 2min) return m_Identity;
+    if (key != m_ValidatedKey) Invalidate();
+    auto identity = Request("/v2/auth/whoami?ids=full", key);
+    const auto &api = Field(identity, "api");
+    const auto &grant = Field(identity, "grant");
+    if (!grant.is_object() || !Field(grant, "restricted").is_boolean() ||
+        String(Field(api, "version")).empty()) {
+        throw AnytypeError(502, "Anytype returned invalid v2 API key details.");
+    }
+    m_Identity = identity;
+    m_ValidatedKey = key;
+    m_ValidatedAt = now;
+    return identity;
+}
+
+Json Anytype::WhoAmI() {
+    std::lock_guard lock(m_Mutex);
+    return ValidateKey(m_Load("api_key"));
+}
+
 std::string Anytype::LoginChallengeId() {
-    const char *BASE_URL = "http://localhost:31009";
-    const char *API_VERSION = "2025-11-08";
-    const char *APP_NAME = "Concentrate";
-
-    httplib::Client client(BASE_URL);
-    client.set_default_headers({
-        {"Anytype-Version", API_VERSION},
-        {"Content-Type", "application/json"},
-    });
-    client.set_connection_timeout(3, 0);
-    client.set_read_timeout(30, 0);
-    client.set_write_timeout(30, 0);
-
-    nlohmann::json body = {{"app_name", APP_NAME}};
-    spdlog::info("Anytype: Requesting login challenge for app '{}'", APP_NAME);
-    auto res = client.Post("/v1/auth/challenges", body.dump(), "application/json");
-
-    if (!res) {
-        spdlog::error("Anytype: Failed to connect to server for login challenge");
-        throw std::runtime_error("Anytype: connection failed");
-    }
-
-    if (res->status < 200 || res->status >= 300) {
-        spdlog::error("Anytype: Login challenge failed with HTTP {}: {}", res->status, res->body);
-        throw std::runtime_error("Anytype: HTTP " + std::to_string(res->status) + " — " +
-                                 res->body);
-    }
-
-    auto j = nlohmann::json::parse(res->body);
-    std::string challenge_id = j.at("challenge_id").get<std::string>();
-    spdlog::info("Anytype: Received challenge ID: {}", challenge_id);
-    return challenge_id;
+    std::lock_guard lock(m_Mutex);
+    const Json body = {{"app_name", "Concentrate"}};
+    const auto id = String(Field(Request("/v2/auth/challenges", "", &body), "challenge_id"));
+    if (id.empty()) throw AnytypeError(502, "Anytype returned no challenge ID.");
+    return id;
 }
 
-// ─────────────────────────────────────
-std::string Anytype::CreateApiKey(const std::string &challenge_id, const std::string &code) {
-    const char *BASE_URL = "http://localhost:31009";
-    const char *API_VERSION = "2025-11-08";
-
-    httplib::Client client(BASE_URL);
-    client.set_default_headers({
-        {"Anytype-Version", API_VERSION},
-        {"Content-Type", "application/json"},
-    });
-    client.set_connection_timeout(3, 0);
-    client.set_read_timeout(30, 0);
-    client.set_write_timeout(30, 0);
-
-    nlohmann::json body = {{"challenge_id", challenge_id}, {"code", code}};
-    spdlog::info("Anytype: Creating API key for challenge ID: {}", challenge_id);
-    auto res = client.Post("/v1/auth/api_keys", body.dump(), "application/json");
-
-    if (!res) {
-        spdlog::error("Anytype: Failed to connect to server for API key creation");
-        throw std::runtime_error("Anytype: connection failed");
+void Anytype::CreateApiKey(const std::string &challengeId, const std::string &code) {
+    if (challengeId.empty() || code.size() != 4 ||
+        !std::ranges::all_of(code, [](char digit) { return digit >= '0' && digit <= '9'; })) {
+        throw AnytypeError(400, "Enter the four-digit code shown in Anytype.");
     }
-
-    if (res->status < 200 || res->status >= 300) {
-        spdlog::error("Anytype: API key creation failed with HTTP {}: {}", res->status, res->body);
-        throw std::runtime_error("Anytype: HTTP " + std::to_string(res->status) + " — " +
-                                 res->body);
-    }
-
-    auto j = nlohmann::json::parse(res->body);
-    std::string api_key = j.at("api_key").get<std::string>();
-    m_Secrets.SaveSecret("api_key", api_key);
-    spdlog::info("Anytype: API key created and saved successfully");
-    return api_key;
+    std::lock_guard lock(m_Mutex);
+    const Json body = {{"challenge_id", challengeId}, {"code", code}};
+    const auto key = String(Field(Request("/v2/auth/api_keys", "", &body), "api_key"));
+    if (key.empty()) throw AnytypeError(502, "Anytype returned no API key.");
+    ValidateKey(key);
+    if (!m_Save("api_key", key)) throw AnytypeError(500, "Could not save the Anytype key in libsecret.");
 }
 
-// ─────────────────────────────────────
-nlohmann::json Anytype::GetSpaces() {
-    const char *BASE_URL = "http://localhost:31009";
-    const char *API_VERSION = "2025-11-08";
-    std::string api_key = m_Secrets.LoadSecret("api_key");
-    std::string space_id = m_Secrets.LoadSecret("space_id");
-
-    httplib::Client client(BASE_URL);
-    client.set_default_headers({
-        {"Anytype-Version", API_VERSION},
-        {"Authorization", "Bearer " + api_key},
-        {"Content-Type", "application/json"},
-    });
-    client.set_connection_timeout(3, 0);
-    client.set_read_timeout(30, 0);
-    client.set_write_timeout(30, 0);
-
-    spdlog::info("Anytype: Fetching available spaces");
-    auto res = client.Get("/v1/spaces");
-
-    if (!res) {
-        spdlog::error("Anytype: Failed to connect to server for spaces");
-        throw std::runtime_error("Anytype: connection failed");
-    }
-
-    if (res->status < 200 || res->status >= 300) {
-        spdlog::error("Anytype: Spaces fetch failed with HTTP {}: {}", res->status, res->body);
-        throw std::runtime_error("Anytype: HTTP " + std::to_string(res->status) + " — " +
-                                 res->body);
-    }
-
-    spdlog::info("Anytype: Successfully fetched spaces");
-    return nlohmann::json::parse(res->body);
-}
-// ─────────────────────────────────────
-void Anytype::SetDefaultSpace(std::string space_id) {
-    m_Secrets.SaveSecret("default_space_id", space_id);
-    spdlog::info("Anytype: Set default space to: {}", space_id);
+const Json &Anytype::GetAnytypeObjects(const Json &payload) {
+    const auto &rows = Field(payload, "data");
+    if (!rows.is_array()) throw AnytypeError(502, "Anytype returned an invalid list.");
+    return rows;
 }
 
-// ─────────────────────────────────────
-nlohmann::json Anytype::GetPage(const std::string &id) {
-    const std::string base = "http://localhost:31009";
-    const std::string api_version = "2025-11-08";
-
-    // Load secrets
-    std::string api_key = m_Secrets.LoadSecret("api_key");
-    std::string space_id = m_Secrets.LoadSecret("default_space_id");
-
-    if (api_key.empty() || space_id.empty()) {
-        spdlog::error("Anytype: API key or default space ID is missing");
-        return nlohmann::json::object();
-    }
-
-    // Build URL
-    std::string url = "/v1/spaces/" + space_id + "/objects/" + id;
-
-    httplib::Client client(base);
-    client.set_default_headers({
-        {"Authorization", "Bearer " + api_key},
-        {"Anytype-Version", api_version},
-        {"Content-Type", "application/json"},
-    });
-    client.set_connection_timeout(3, 0);
-    client.set_read_timeout(30, 0);
-    client.set_write_timeout(30, 0);
-
-    spdlog::debug("Anytype: Fetching page with ID: {}", id);
-    if (auto res = client.Get(url.c_str())) {
-        if (res->status == 200) {
-            try {
-                nlohmann::json page_json = nlohmann::json::parse(res->body);
-                spdlog::debug("Anytype: Successfully fetched page: {}", id);
-                return page_json;
-            } catch (const nlohmann::json::parse_error &e) {
-                spdlog::error("Anytype: Failed to parse JSON response for page {}: {}", id,
-                              e.what());
-                return {};
-            }
-        } else {
-            spdlog::error("Anytype: Failed to fetch page {}, HTTP status: {}", id, res->status);
-            return {};
-        }
-    } else {
-        spdlog::error("Anytype: HTTP request failed for page {}: {}", id,
-                      httplib::to_string(res.error()));
-        return {};
-    }
-}
-
-// ─────────────────────────────────────
-nlohmann::json Anytype::GetTasks() {
-    const std::string base = "http://localhost:31009";
-    const std::string api_version = "2025-11-08";
-    const int limit = 50;
-
-    std::string api_key = m_Secrets.LoadSecret("api_key");
-    std::string space_id = m_Secrets.LoadSecret("default_space_id");
-
-    if (api_key.empty() || space_id.empty()) {
-        throw std::runtime_error("Missing Anytype API key or space ID");
-    }
-
-    httplib::Client client(base);
-    client.set_default_headers({
-        {"Authorization", "Bearer " + api_key},
-        {"Anytype-Version", api_version},
-        {"Content-Type", "application/json"},
-    });
-    client.set_connection_timeout(3, 0);
-    client.set_read_timeout(30, 0);
-    client.set_write_timeout(30, 0);
-
-    spdlog::info("Anytype: Starting task retrieval from space: {}", space_id);
-    nlohmann::json tasks = nlohmann::json::array();
-    std::unordered_set<std::string> seen_task_ids;
+Json Anytype::ReadPages(const std::string &path, const std::string &key, const Json *body) {
+    Json rows = Json::array();
+    const char separator = path.contains('?') ? '&' : '?';
+    bool limitedSpaces = false;
     int offset = 0;
-    constexpr int kMaxTasks = 2000;
-    while (true) {
-        nlohmann::json body = nlohmann::json::object();
-        body["types"] = nlohmann::json::array({"task"});
-        body["offset"] = offset;
-        body["limit"] = limit;
-
-        std::string path = "/v1/spaces/" + space_id + "/search";
-        spdlog::debug("Anytype: Fetching tasks batch with offset: {}, limit: {}", offset, limit);
-        auto res = client.Post(path.c_str(), body.dump(), "application/json");
-        if (!res) {
-            spdlog::error("Anytype: Connection failed during task retrieval");
-            return tasks;
+    for (int page = 0; page < 50; ++page) {
+        auto response = Request(path + separator + "limit=200&offset=" + std::to_string(offset),
+                                key, body);
+        const auto &items = GetAnytypeObjects(response);
+        const auto &more = Field(response, "has_more");
+        const auto &reportedOffset = Field(response, "offset");
+        if (!more.is_boolean() || !reportedOffset.is_number_integer() ||
+            reportedOffset.get<int>() != offset || (more == true && items.empty())) {
+            throw AnytypeError(502, "Anytype returned invalid pagination.");
         }
-        if (res->status < 200 || res->status >= 300) {
-            spdlog::error("Anytype: Task retrieval failed with HTTP {}: {}", res->status,
-                          res->body);
-            return tasks;
+        if (body && Field(response, "warnings").is_array() && !response["warnings"].empty()) {
+            throw AnytypeError(503, "Anytype reported an incomplete task search. Try again shortly.");
         }
-
-        nlohmann::json payload = nlohmann::json::parse(res->body);
-        nlohmann::json objects = GetAnytypeObjects(payload);
-        int total = GetExtractLength(payload);
-        if (objects.is_array()) {
-            int idx = 0;
-            for (const auto &obj : objects) {
-                nlohmann::json task = NormalizeTask(obj, offset + idx);
-                spdlog::debug("Anytype: Processing task ID: {}", task["id"].get<std::string>());
-
-                const std::string task_id = task["id"].get<std::string>();
-                if (seen_task_ids.find(task_id) != seen_task_ids.end()) {
-                    spdlog::debug("Anytype: Skipping duplicate task ID: {}", task_id);
-                    idx += 1;
-                    continue;
-                }
-
-                bool done = task.contains("done") && task["done"].is_boolean()
-                                ? task["done"].get<bool>()
-                                : false;
-                if (!done) {
-                    // get markdown
-                    nlohmann::json page = GetPage(task_id);
-                    task["markdown"] = page["object"]["markdown"].get<std::string>();
-                    tasks.push_back(task);
-                    seen_task_ids.insert(task_id);
-                }
-                idx += 1;
-            }
+        limitedSpaces = limitedSpaces || Field(response, "has_not_granted_spaces") == true;
+        for (const auto &item : items) rows.push_back(item);
+        if (more == false) {
+            const auto total = rows.size();
+            return {{"data", std::move(rows)}, {"total", total}, {"has_more", false},
+                    {"has_not_granted_spaces", limitedSpaces}};
         }
-
-        if (tasks.size() >= static_cast<size_t>(kMaxTasks)) {
-            spdlog::warn("Anytype: Reached maximum task limit of {}", kMaxTasks);
-            break;
-        }
-
-        if (!objects.is_array() || objects.size() < static_cast<size_t>(limit)) {
-            break;
-        }
-        if (total >= 0 && offset + limit >= total) {
-            break;
-        }
-        offset += limit;
+        offset += static_cast<int>(items.size());
     }
-
-    spdlog::info("Anytype: Completed task retrieval, found {} active tasks", tasks.size());
-    return tasks;
+    throw AnytypeError(502, "Anytype list exceeded the pagination limit.");
 }
 
-// ─────────────────────────────────────
-nlohmann::json Anytype::GetAnytypeObjects(const nlohmann::json &payload) {
-    if (payload.contains("data") && payload["data"].is_object()) {
-        const auto &data = payload["data"];
-        if (data.contains("objects") && data["objects"].is_array()) {
-            return data["objects"];
-        }
-        if (data.contains("results") && data["results"].is_array()) {
-            return data["results"];
-        }
-    }
-    if (payload.contains("objects") && payload["objects"].is_array()) {
-        return payload["objects"];
-    }
-    if (payload.contains("results") && payload["results"].is_array()) {
-        return payload["results"];
-    }
-    if (payload.contains("data") && payload["data"].is_array()) {
-        return payload["data"];
-    }
-    return nlohmann::json::array();
+Json Anytype::GetSpaces() {
+    std::lock_guard lock(m_Mutex);
+    const auto key = m_Load("api_key");
+    ValidateKey(key);
+    return ReadPages("/v2/spaces?ids=full", key);
 }
 
-// ─────────────────────────────────────
-int Anytype::GetExtractLength(const nlohmann::json &payload) {
-    if (payload.contains("data") && payload["data"].is_object()) {
-        const auto &data = payload["data"];
-        if (data.contains("total") && data["total"].is_number()) {
-            return data["total"].get<int>();
-        }
-    }
-    if (payload.contains("total") && payload["total"].is_number()) {
-        return payload["total"].get<int>();
-    }
-    if (payload.contains("meta") && payload["meta"].is_object()) {
-        const auto &meta = payload["meta"];
-        if (meta.contains("total") && meta["total"].is_number()) {
-            return meta["total"].get<int>();
-        }
-    }
-    if (payload.contains("pagination") && payload["pagination"].is_object()) {
-        const auto &pagination = payload["pagination"];
-        if (pagination.contains("total") && pagination["total"].is_number()) {
-            return pagination["total"].get<int>();
-        }
-    }
-    return -1;
+std::string Anytype::GetSpaceID() {
+    // The worker uses this to identify cached documents while the server is offline.
+    return m_Load("default_space_id");
 }
 
-// ─────────────────────────────────────
-nlohmann::json Anytype::GetCategoriesOfTasks() {
-    const std::string base = "http://localhost:31009";
-    const std::string api_version = "2025-11-08";
-
-    // Load secrets
-    std::string api_key = m_Secrets.LoadSecret("api_key");
-    std::string space_id = m_Secrets.LoadSecret("default_space_id");
-    std::string prop_id = m_Secrets.LoadSecret("task_categories_id");
-
-    if (api_key.empty() || space_id.empty()) {
-        spdlog::error("Anytype: API key or default space ID is missing");
-        return nlohmann::json::object();
-    }
-
-    // Build URL
-    std::string url = "/v1/spaces/" + space_id + "/properties/" + prop_id + "/tags";
-
-    httplib::Client client(base);
-    client.set_default_headers({
-        {"Authorization", "Bearer " + api_key},
-        {"Anytype-Version", api_version},
-        {"Content-Type", "application/json"},
-    });
-
-    client.set_connection_timeout(3, 0);
-    client.set_read_timeout(30, 0);
-    client.set_write_timeout(30, 0);
-
-    if (auto res = client.Get(url.c_str())) {
-        if (res->status == 200) {
-            try {
-                nlohmann::json page_json = nlohmann::json::parse(res->body);
-                return page_json;
-            } catch (const nlohmann::json::parse_error &e) {
-                spdlog::error("Anytype: Failed to parse JSON response for page {}: {}", prop_id,
-                              e.what());
-                return {};
-            }
-        } else {
-            spdlog::error("Anytype: Failed to fetch page {}, HTTP status: {}", prop_id,
-                          res->status);
-            return {};
+std::string Anytype::ResolveSpace(const std::string &key, const std::string &space) {
+    PathPart(space);
+    ValidateKey(key);
+    const auto list = ReadPages("/v2/spaces?ids=full", key);
+    std::string resolved;
+    for (const auto &row : GetAnytypeObjects(list)) {
+        const auto id = String(Field(row, "id"));
+        if (id == space) return id;
+        const auto base = id.substr(0, id.find('.'));
+        if (space.size() == 6 && base.ends_with(space)) {
+            if (!resolved.empty()) throw AnytypeError(400, "The Anytype space reference is ambiguous.");
+            resolved = id;
         }
-    } else {
-        spdlog::error("Anytype: HTTP request failed for page {}: {}", prop_id,
-                      httplib::to_string(res.error()));
-        return {};
     }
+    if (resolved.empty()) throw AnytypeError(403, "The selected space is unavailable to this Anytype key.");
+    return resolved;
 }
 
-// ─────────────────────────────────────
-nlohmann::json Anytype::PropertyByKey(const nlohmann::json &properties, const std::string &key) {
-    if (!properties.is_array()) {
-        return nlohmann::json();
-    }
-    for (const auto &prop : properties) {
-        if (!prop.is_object()) {
-            continue;
-        }
-        auto it = prop.find("key");
-        if (it == prop.end() || !it->is_string()) {
-            continue;
-        }
-        std::string prop_key = it->get<std::string>();
-        if (strcasecmp(prop_key.c_str(), key.c_str()) == 0) {
-            return prop;
-        }
-    }
-    return nlohmann::json();
+void Anytype::SetDefaultSpace(const std::string &spaceId) {
+    std::lock_guard lock(m_Mutex);
+    const auto fullId = ResolveSpace(m_Load("api_key"), spaceId);
+    if (!m_Save("default_space_id", fullId))
+        throw AnytypeError(500, "Could not save the Anytype space in libsecret.");
+    Invalidate();
 }
 
-// ─────────────────────────────────────
-std::string Anytype::GetString(const nlohmann::json &j, const std::string &key,
-                               const std::string &fallback) {
-    if (!j.contains(key)) {
-        return fallback;
-    }
-
-    if (j.at(key).is_string()) {
-        return j.at(key).get<std::string>();
-    }
-
-    return fallback;
+void Anytype::Configure(const std::string &apiKey, const std::string &spaceId) {
+    std::lock_guard lock(m_Mutex);
+    const auto fullId = ResolveSpace(apiKey, spaceId);
+    if (!m_Save("api_key", apiKey) || !m_Save("default_space_id", fullId))
+        throw AnytypeError(500, "Could not save the Anytype configuration in libsecret.");
+    Invalidate();
 }
 
-// ─────────────────────────────────────
-nlohmann::json Anytype::ExtractArray(const nlohmann::json &prop) {
-    nlohmann::json out = nlohmann::json::array();
-
-    if (!prop.is_object()) {
-        return out;
-    }
-
-    auto it = prop.find("multi_select");
-    if (it == prop.end() || !it->is_array()) {
-        return out;
-    }
-
-    for (const auto &tag : *it) {
-        if (!tag.is_object()) {
-            continue;
-        }
-
-        std::string name = GetString(tag, "name", "");
-        if (!name.empty()) {
-            out.push_back(name);
-        }
-    }
-
-    return out;
-}
-
-// ─────────────────────────────────────
-nlohmann::json Anytype::NormalizeTask(const nlohmann::json &obj, int fallback_id) {
-    std::string id = GetString(obj, "id", "");
-    if (id.empty()) {
-        id = GetString(obj, "objectId", "");
-    }
-    if (id.empty()) {
-        id = GetString(obj, "object_id", "");
-    }
-    if (id.empty()) {
-        id = GetString(obj, "uid", "");
-    }
-    if (id.empty()) {
-        id = "anytype-" + std::to_string(fallback_id);
-        spdlog::warn("Anytype: Task at index {} has no valid ID, generated: {}", fallback_id, id);
-    }
-
-    std::string title = GetString(obj, "name", "");
-    if (title.empty()) {
-        title = GetString(obj, "title", "(Untitled)");
-    }
-    if (title == "(Untitled)") {
-        spdlog::debug("Anytype: Task {} has no title, using default", id);
-    }
-
-    nlohmann::json properties =
-        obj.contains("properties") ? obj["properties"] : nlohmann::json::array();
-    nlohmann::json done_prop = PropertyByKey(properties, "done");
-    nlohmann::json category_prop = PropertyByKey(properties, "category");
-    nlohmann::json apps_allowed_prop = PropertyByKey(properties, "apps_allowed");
-    nlohmann::json app_title_prop = PropertyByKey(properties, "app_title");
-    nlohmann::json priority_key = PropertyByKey(properties, "priority");
-
-    if (m_Secrets.LoadSecret("task_categories_id").empty()) {
-        for (auto prop : properties) {
-            if (prop["key"] == "category") {
-                bool ok = m_Secrets.SaveSecret("task_categories_id", prop["id"]);
-                if (!ok) {
-                    spdlog::error("Impossible to save task_categories_id on Secrets");
-                }
+std::string Anytype::SpacePath(const std::string &key, const std::string &space) {
+    if (key.empty() || space.empty()) throw AnytypeError(400, "Missing Anytype API key or space ID.");
+    auto identity = ValidateKey(key);
+    auto resolved = PathPart(space);
+    const auto &grant = identity["grant"];
+    if (grant["restricted"] == true) {
+        resolved.clear();
+        for (const auto &row : Field(grant, "spaces")) {
+            const auto full = String(Field(row, "id"));
+            if (full == space) {
+                resolved = full;
                 break;
             }
+            if (space.size() == 6 && full.substr(0, full.find('.')).ends_with(space)) {
+                if (!resolved.empty()) throw AnytypeError(400, "The Anytype space reference is ambiguous.");
+                resolved = full;
+            }
+        }
+        if (resolved.empty()) throw AnytypeError(403, "The Anytype key does not grant access to the selected space.");
+    }
+    return "/v2/spaces/" + PathPart(resolved);
+}
+
+const Json &Anytype::TaskProperties(const std::string &path, const std::string &key) {
+    const auto now = std::chrono::steady_clock::now();
+    if (m_SchemaPath != path || now - m_SchemaAt >= 5min) {
+        // A space can have properties that the Task type does not expose to its search.
+        const auto type = Request(path + "/types/task", key);
+        const auto &properties = Field(Field(type, "type_settings"), "property_definitions");
+        if (!properties.is_array()) throw AnytypeError(502, "Anytype returned an invalid Task type schema.");
+        m_Properties = properties;
+        m_Options.clear();
+        m_SchemaPath = path;
+        m_SchemaAt = now;
+    }
+    return m_Properties;
+}
+
+const Json &Anytype::PropertyOptions(const std::string &path, const std::string &key,
+                                     const std::string &property) {
+    const auto &schema = TaskProperties(path, key);
+    auto entry = m_Options.find(property);
+    if (entry != m_Options.end()) return entry->second;
+    Json options = Json::array();
+    for (const auto &field : schema) {
+        if (Field(field, "property") == property &&
+            (Field(field, "format") == "select" || Field(field, "format") == "multi_select")) {
+            options = ReadPages(path + "/properties/" + property + "/options", key)["data"];
+            break;
         }
     }
+    return m_Options.emplace(property, std::move(options)).first->second;
+}
 
-    bool done = done_prop.contains("checkbox") && done_prop["checkbox"].is_boolean()
-                    ? done_prop["checkbox"].get<bool>()
-                    : false;
-    // std::string category = "Uncategorized";
-    nlohmann::json category_json;
-    if (category_prop.contains("select") && category_prop["select"].is_object()) {
-        category_json = category_prop;
+Json Anytype::GetCategoriesOfTasks() {
+    std::lock_guard lock(m_Mutex);
+    const auto key = m_Load("api_key");
+    const auto &data = PropertyOptions(SpacePath(key, GetSpaceID()), key, "category");
+    return {{"data", data}, {"total", data.size()}, {"has_more", false}};
+}
+
+Json Anytype::GetPage(const std::string &id) {
+    std::lock_guard lock(m_Mutex);
+    const auto key = m_Load("api_key");
+    const auto path = SpacePath(key, GetSpaceID());
+    auto document = Request(path + "/objects/" + PathPart(id), key);
+    if (!Field(document, "properties").is_object() || Field(document, "id") != id)
+        throw AnytypeError(502, "Anytype returned an invalid AnyBlock document.");
+    return NormalizeTask(document);
+}
+
+Json Anytype::GetTasks(bool refresh) {
+    std::lock_guard lock(m_Mutex);
+    const auto key = m_Load("api_key");
+    const auto space = GetSpaceID();
+    try {
+        const auto path = SpacePath(key, space);
+        const auto now = std::chrono::steady_clock::now();
+        if (!refresh && m_TaskPath == space && now - m_TasksAt < 30s) return m_Tasks;
+        if (refresh) m_SchemaPath.clear();
+        const auto &schema = TaskProperties(path, key);
+        static constexpr std::array fields{"done", "category", "priority", "apps_allowed",
+                                            "app_title", "description", "project"};
+        Json body = {{"type", "task"}, {"filter", "done = false"}, {"fields", Json::array()}};
+        bool hasDoneCheckbox = false;
+        for (const auto &field : schema) {
+            const auto slug = String(Field(field, "property"));
+            if (std::ranges::find(fields, slug) != fields.end()) body["fields"].push_back(slug);
+            if (slug == "done" && Field(field, "format") == "checkbox")
+                hasDoneCheckbox = true;
+        }
+        if (!hasDoneCheckbox)
+            throw AnytypeError(422, "The selected Anytype space has no done checkbox for filtering Tasks.");
+        auto response = ReadPages(path + "/search", key, &body);
+        PropertyOptions(path, key, "category");
+        PropertyOptions(path, key, "priority");
+        Json tasks = Json::array();
+        std::unordered_set<std::string> seen;
+        for (const auto &row : GetAnytypeObjects(response)) {
+            auto task = NormalizeTask(row, m_Options);
+            const auto id = String(task["id"]);
+            if (Field(row, "type") == "task" && !id.empty() && task["done"] == false &&
+                seen.insert(id).second)
+                tasks.push_back(std::move(task));
+        }
+        m_Tasks = std::move(tasks);
+        m_TaskPath = space;
+        m_TasksAt = now;
+        return m_Tasks;
+    } catch (const AnytypeError &error) {
+        if (!refresh && error.Status() == 503 && key == m_ValidatedKey &&
+            m_TaskPath == space && m_Tasks.is_array()) return m_Tasks;
+        throw;
     }
+}
 
-    nlohmann::json out = nlohmann::json::object();
-    out["id"] = id;
-    out["title"] = title;
-    out["category"] = category_json;
-    out["done"] = done;
-    out["priority"] = priority_key["select"]; //["name"];
-    out["allowed_app_ids"] = ExtractArray(apps_allowed_prop);
-    out["allowed_titles"] = ExtractArray(app_title_prop);
+const Json &Anytype::PropertyByKey(const Json &properties, const std::string &key) {
+    return Field(properties, key);
+}
 
-    spdlog::debug("Anytype: Normalized task {}: title='{}', done={}", id, title, done);
-    return out;
+Json Anytype::ExtractArray(const Json &property) {
+    Json values = Json::array();
+    if (property.is_array()) {
+        for (const auto &entry : property) {
+            if (entry.is_string() && !entry.get_ref<const std::string &>().empty())
+                values.push_back(entry);
+        }
+    }
+    return values;
+}
+
+Json Anytype::NormalizeTask(const Json &object, const Options &options) {
+    const auto &properties = Field(object, "properties");
+    const auto option = [&](const std::string &key) -> Json {
+        const auto values = ExtractArray(PropertyByKey(properties, key));
+        if (values.empty()) return nullptr;
+        const auto it = options.find(key);
+        if (it != options.end()) {
+            for (const auto &row : it->second) {
+                if (Field(row, "name") == values.front()) return row;
+            }
+        }
+        return {{"name", values.front()}};
+    };
+    auto title = String(PropertyByKey(properties, "name"));
+    if (title.empty()) title = String(Field(object, "name"));
+    const auto category = option("category");
+    const auto &projectValue = PropertyByKey(properties, "project");
+    auto project = String(projectValue);
+    if (project.empty() && projectValue.is_array() && !projectValue.empty())
+        project = String(projectValue.front());
+    return {
+        {"id", String(Field(object, "id"))},
+        {"title", title.empty() ? "(Untitled)" : title},
+        {"description", String(PropertyByKey(properties, "description"))},
+        {"markdown", BlockMarkdown(Field(object, "blocks"))},
+        {"category", category.is_null() ? Json() : Json{{"select", category}}},
+        {"priority", option("priority")},
+        {"done", PropertyByKey(properties, "done") == true},
+        {"allowed_app_ids", ExtractArray(PropertyByKey(properties, "apps_allowed"))},
+        {"allowed_titles", ExtractArray(PropertyByKey(properties, "app_title"))},
+        {"project", project},
+    };
 }

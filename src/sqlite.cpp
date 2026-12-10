@@ -30,8 +30,14 @@ SQLite::SQLite(const std::string &db_path) : m_Db(nullptr), m_DbPath(db_path) {
     ExecIgnoringErrors("PRAGMA auto_vacuum=INCREMENTAL");
     ExecIgnoringErrors("PRAGMA optimize");
 
-    Init();
-    PrepareStatements();
+    try {
+        Init();
+        MigrateBehavior();
+        PrepareStatements();
+    } catch (...) {
+        sqlite3_close(m_Db);
+        throw;
+    }
 }
 
 // ─────────────────────────────────────
@@ -211,6 +217,7 @@ void SQLite::Init() {
 // ─────────────────────────────────────
 void SQLite::InsertMonitoringSession(double start_time, double end_time, double duration,
                                      int state) {
+    std::lock_guard lock(m_DbMutex);
     if (!m_InsertMonitoringStmt) {
         spdlog::error("InsertMonitoring stmt not prepared");
         return;
@@ -232,6 +239,7 @@ void SQLite::InsertMonitoringSession(double start_time, double end_time, double 
 
 // ─────────────────────────────────────
 bool SQLite::UpdateMonitoringSession(double end_time, double duration, int state) {
+    std::lock_guard lock(m_DbMutex);
     if (!m_UpdateMonitoringStmt) {
         spdlog::error("UpdateMonitoring stmt not prepared");
         return false;
@@ -256,6 +264,7 @@ bool SQLite::UpdateMonitoringSession(double end_time, double duration, int state
 
 // ─────────────────────────────────────
 nlohmann::json SQLite::GetTodayMonitoringTimeSummary() {
+    std::lock_guard lock(m_DbMutex);
     const double from_epoch = GetLocalDayStartEpoch(0);
     const double now_epoch = std::chrono::duration<double>(
                                std::chrono::system_clock::now().time_since_epoch())
@@ -319,6 +328,7 @@ nlohmann::json SQLite::GetTodayMonitoringTimeSummary() {
 // ─────────────────────────────────────
 void SQLite::InsertHydrationResponse(const std::string &answer, double prompted_at,
                                      double answered_at) {
+    std::lock_guard lock(m_DbMutex);
     const char *sql = R"(
         INSERT INTO hydration_log (prompted_at, answered_at, answer)
         VALUES (?, ?, ?)
@@ -344,6 +354,7 @@ void SQLite::InsertHydrationResponse(const std::string &answer, double prompted_
 
 // ─────────────────────────────────────
 nlohmann::json SQLite::GetHydrationSummaryLast24h() {
+    std::lock_guard lock(m_DbMutex);
     const double now_epoch = std::chrono::duration<double>(
                                std::chrono::system_clock::now().time_since_epoch())
                                .count();
@@ -404,6 +415,7 @@ nlohmann::json SQLite::GetHydrationSummaryLast24h() {
 void SQLite::InsertEventNew(const std::string &appId, const std::string &title,
                             const std::string &taskCategory, double start_time, double end_time,
                             double duration, int state) {
+    std::lock_guard lock(m_DbMutex);
     if (!m_InsertEventStmt) {
         spdlog::error("InsertEvent stmt not prepared");
         return;
@@ -436,6 +448,7 @@ void SQLite::InsertEventNew(const std::string &appId, const std::string &title,
 bool SQLite::UpdateEventNew(const std::string &appId, const std::string &title,
                             const std::string &taskCategory, double end_time, double duration,
                             int state) {
+    std::lock_guard lock(m_DbMutex);
     if (!m_UpdateEventStmt) {
         spdlog::error("UpdateEvent stmt not prepared");
         return false;
@@ -479,6 +492,7 @@ bool SQLite::UpdateEventNew(const std::string &appId, const std::string &title,
 
 // ─────────────────────────────────────
 nlohmann::json SQLite::FetchTodayCategorySummary() {
+    std::lock_guard lock(m_DbMutex);
     nlohmann::json rows = nlohmann::json::array();
 
     const double from_epoch = GetLocalDayStartEpoch(0);
@@ -519,6 +533,7 @@ nlohmann::json SQLite::FetchTodayCategorySummary() {
 
 // ─────────────────────────────────────
 nlohmann::json SQLite::GetFocusSummary(int days) {
+    std::lock_guard lock(m_DbMutex);
     sqlite3_stmt *stmt = nullptr;
 
     if (days < 1) {
@@ -576,6 +591,7 @@ nlohmann::json SQLite::GetFocusSummary(int days) {
 
 // ─────────────────────────────────────
 nlohmann::json SQLite::GetTodayFocusTimeSummary() {
+    std::lock_guard lock(m_DbMutex);
     sqlite3_stmt *stmt = nullptr;
 
     const double from_epoch = GetLocalDayStartEpoch(0);
@@ -630,6 +646,7 @@ nlohmann::json SQLite::GetTodayFocusTimeSummary() {
 
 // ─────────────────────────────────────
 nlohmann::json SQLite::GetTodayDailyActivitiesSummary() {
+    std::lock_guard lock(m_DbMutex);
     sqlite3_stmt *stmt = nullptr;
 
     const double from_epoch = GetLocalDayStartEpoch(0);
@@ -671,6 +688,7 @@ nlohmann::json SQLite::GetTodayDailyActivitiesSummary() {
 
 // ─────────────────────────────────────
 nlohmann::json SQLite::GetFocusPercentageByCategory(int days) {
+    std::lock_guard lock(m_DbMutex);
     sqlite3_stmt *stmt = nullptr;
 
     if (days < 1) {
@@ -726,6 +744,7 @@ nlohmann::json SQLite::GetFocusPercentageByCategory(int days) {
 
 // ─────────────────────────────────────
 nlohmann::json SQLite::GetCategoryTimeSummary(int days) {
+    std::lock_guard lock(m_DbMutex);
     sqlite3_stmt *stmt = nullptr;
 
     if (days < 1) {
@@ -771,6 +790,7 @@ nlohmann::json SQLite::GetCategoryTimeSummary(int days) {
 
 // ─────────────────────────────────────
 nlohmann::json SQLite::GetCategoryFocusSplit(int days) {
+    std::lock_guard lock(m_DbMutex);
     sqlite3_stmt *stmt = nullptr;
 
     if (days < 1) {
@@ -847,6 +867,7 @@ nlohmann::json SQLite::GetCategoryFocusSplit(int days) {
 
 // ─────────────────────────────────────
 nlohmann::json SQLite::FetchDailyAppUsageByAppId(int days) {
+    std::lock_guard lock(m_DbMutex);
     sqlite3_stmt *stmt = nullptr;
 
     if (days < 1) {
@@ -920,6 +941,7 @@ static nlohmann::json DefaultPomodoroState() {
 
 // ─────────────────────────────────────
 nlohmann::json SQLite::GetPomodoroState() {
+    std::lock_guard lock(m_DbMutex);
     sqlite3_stmt *stmt = nullptr;
     const char *sql =
         "SELECT phase, cycle_step, is_running, is_paused, time_left, focus_duration, "
@@ -962,6 +984,7 @@ nlohmann::json SQLite::GetPomodoroState() {
 
 // ─────────────────────────────────────
 bool SQLite::SavePomodoroState(const nlohmann::json &state, std::string &error) {
+    std::lock_guard lock(m_DbMutex);
     error.clear();
     sqlite3_stmt *stmt = nullptr;
 
@@ -1023,6 +1046,7 @@ bool SQLite::SavePomodoroState(const nlohmann::json &state, std::string &error) 
 
 // ─────────────────────────────────────
 nlohmann::json SQLite::GetPomodoroTodayStats() {
+    std::lock_guard lock(m_DbMutex);
     sqlite3_stmt *stmt = nullptr;
     const char *sql =
         "SELECT focus_sessions, focus_seconds, updated_at "
@@ -1050,6 +1074,7 @@ nlohmann::json SQLite::GetPomodoroTodayStats() {
 
 // ─────────────────────────────────────
 bool SQLite::IncrementPomodoroFocusToday(int focusSeconds, std::string &error) {
+    std::lock_guard lock(m_DbMutex);
     error.clear();
     if (focusSeconds < 0) {
         focusSeconds = 0;
@@ -1149,11 +1174,14 @@ void SQLite::UpsertCategory(const std::string &category, const nlohmann::json &a
 void SQLite::AddRecurringTask(const std::string &name, const std::vector<std::string> &appIds,
                               const std::vector<std::string> &appTitles, const std::string &icon,
                               const std::string &color) {
+    std::lock_guard lock(m_DbMutex);
     sqlite3_stmt *stmt = nullptr;
 
     const char *sql = "INSERT INTO recurring_tasks "
                       "(name, app_ids, app_titles, icon, color, updated_at) "
-                      "VALUES (?, ?, ?, ?, ?, ?)";
+                      "VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(name) DO UPDATE SET "
+                      "app_ids=excluded.app_ids, app_titles=excluded.app_titles, "
+                      "icon=excluded.icon, color=excluded.color, updated_at=excluded.updated_at";
 
     if (sqlite3_prepare_v2(m_Db, sql, -1, &stmt, nullptr) != SQLITE_OK) {
         spdlog::error("db prepare failed in AddRecurringTask: {}", sqlite3_errmsg(m_Db));
@@ -1163,7 +1191,6 @@ void SQLite::AddRecurringTask(const std::string &name, const std::vector<std::st
     // Convert vectors to JSON strings
     std::string appIdsJson = nlohmann::json(appIds).dump();
     std::string appTitlesJson = nlohmann::json(appTitles).dump();
-    spdlog::error(" \n\n {} {} \n\n", appIdsJson, appTitlesJson);
 
     sqlite3_bind_text(stmt, 1, name.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(stmt, 2, appIdsJson.c_str(), -1, SQLITE_TRANSIENT);
@@ -1183,6 +1210,7 @@ void SQLite::AddRecurringTask(const std::string &name, const std::vector<std::st
 void SQLite::UpdateRecurringTask(const std::string &name, const std::vector<std::string> &appIds,
                                  const std::vector<std::string> &appTitles, const std::string &icon,
                                  const std::string &color) {
+    std::lock_guard lock(m_DbMutex);
     sqlite3_stmt *stmt = nullptr;
 
     const char *sql = "UPDATE recurring_tasks SET "
@@ -1213,6 +1241,7 @@ void SQLite::UpdateRecurringTask(const std::string &name, const std::vector<std:
 
 // ─────────────────────────────────────
 void SQLite::ExcludeRecurringTask(const std::string &name) {
+    std::lock_guard lock(m_DbMutex);
     sqlite3_stmt *stmt = nullptr;
     const char *sql = "DELETE FROM recurring_tasks WHERE name = ?";
     if (sqlite3_prepare_v2(m_Db, sql, -1, &stmt, nullptr) != SQLITE_OK) {
@@ -1230,6 +1259,7 @@ void SQLite::ExcludeRecurringTask(const std::string &name) {
 
 // ─────────────────────────────────────
 nlohmann::json SQLite::FetchRecurringTasks() {
+    std::lock_guard lock(m_DbMutex);
     sqlite3_stmt *stmt = nullptr;
 
     const char *sql = "SELECT name, app_ids, app_titles, icon, color, updated_at "
@@ -1286,6 +1316,7 @@ nlohmann::json SQLite::FetchRecurringTasks() {
 // │             Historical              │
 // ╰─────────────────────────────────────╯
 nlohmann::json SQLite::FetchEvents(int days, int limit) {
+    std::lock_guard lock(m_DbMutex);
     sqlite3_stmt *stmt = nullptr;
 
     if (days < 1) {
@@ -1352,6 +1383,7 @@ nlohmann::json SQLite::FetchEvents(int days, int limit) {
 
 // ─────────────────────────────────────
 nlohmann::json SQLite::FetchHistory(int limit) {
+    std::lock_guard lock(m_DbMutex);
     sqlite3_stmt *stmt = nullptr;
 
     if (limit < 1) {

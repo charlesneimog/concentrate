@@ -3,7 +3,6 @@
 #include <iostream>
 
 #include <nlohmann/json.hpp>
-#include <systemd/sd-bus.h>
 
 #include "common.hpp"
 #include "niri.hpp"
@@ -16,7 +15,8 @@ class Window {
     Window();
     ~Window();
     FocusedWindow GetFocusedWindow();
-    bool StartEventStream(const std::function<void()> &on_relevant_event);
+    bool StartEventStream(const std::function<void()> &on_relevant_event,
+                          const std::function<void()> &on_disconnect);
     void StopEventStream();
     bool IsEventStreamRunning() const;
     bool IsAvailable() const;

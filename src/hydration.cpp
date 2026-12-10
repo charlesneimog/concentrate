@@ -1,6 +1,6 @@
 #include "hydration.hpp"
 
-HydrationService::HydrationService() {
+void HydrationService::Refresh() {
     m_Location = GetLocation();
     GetHydrationRecommendation();
 }
@@ -11,7 +11,8 @@ HydrationService::Location HydrationService::GetLocation() {
     HydrationService::Location loc;
 
     client.set_connection_timeout(3, 0);
-    client.set_read_timeout(10, 0);
+    client.set_read_timeout(3, 0);
+    client.set_max_timeout(3500);
 
     auto res = client.Get("/json");
     if (!res) {
@@ -50,7 +51,8 @@ void HydrationService::GetHydrationRecommendation(double weightKg) {
     client.enable_server_certificate_verification(true);
 
     client.set_connection_timeout(3, 0);
-    client.set_read_timeout(10, 0);
+    client.set_read_timeout(3, 0);
+    client.set_max_timeout(3500);
 
     std::string url = "/v1/forecast?latitude=" + std::to_string(m_Location.latitude) +
                       "&longitude=" + std::to_string(m_Location.longitude) +

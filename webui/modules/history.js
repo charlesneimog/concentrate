@@ -565,9 +565,8 @@ export class HistoryManager {
         await swapWithFade(list, listFrag);
     }
 
-    async updateDailyFocus() {
-        const days = 1;
-        const res = await API.loadFocusToday(days);
+    async updateDailyFocus(focus) {
+        const res = focus ? { ok: true, data: focus } : await API.loadFocusToday(1);
         const container = document.getElementById("i-was-focused");
         const bar = document.getElementById("focus-progress-bar");
         const text = container?.querySelector("p");
@@ -867,8 +866,8 @@ export class HistoryManager {
         if (loadingEl) loadingEl.style.display = "none";
     }
 
-    async updateMonitoringSummary() {
-        const res = await API.loadMonitoringSummary();
+    async updateMonitoringSummary(monitoring) {
+        const res = monitoring ? { ok: true, data: monitoring } : await API.loadMonitoringSummary();
         const container = document.getElementById("i-was-monitoring");
         const bar = document.getElementById("monitoring-progress-bar");
         const content = container?.querySelector(".relative.z-10");
@@ -943,9 +942,8 @@ export class HistoryManager {
         }
     }
 
-    async updateHydrationSummary() {
-        const res = await API.loadHydrationSummary();
-        console.log(res);
+    async updateHydrationSummary(hydration) {
+        const res = hydration ? { ok: true, data: hydration } : await API.loadHydrationSummary();
 
         const container = document.getElementById("hydration");
         const bar = document.getElementById("hydration-bar");
@@ -1027,8 +1025,8 @@ export class HistoryManager {
         content.insertBefore(pBottom, progressWrapper);
     }
 
-    async updateDailyActivities() {
-        const tasksRes = await API.loadRecurringTasks();
+    async updateDailyActivities(recurring, daily) {
+        const tasksRes = recurring ? { ok: true, tasks: recurring } : await API.loadRecurringTasks();
         if (!tasksRes.ok) {
             console.error(`Failed to fetch recurring tasks (status: ${tasksRes.status}): ${tasksRes.errorText || ""}`);
             return;
@@ -1038,7 +1036,7 @@ export class HistoryManager {
 
         let durationsByName = new Map();
         try {
-            const summaryRes = await API.loadDailyActivitiesTodaySummary();
+            const summaryRes = daily ? { ok: true, summary: daily } : await API.loadDailyActivitiesTodaySummary();
             if (summaryRes.ok) {
                 const summary = summaryRes.summary;
                 if (Array.isArray(summary)) {
@@ -1079,11 +1077,11 @@ export class HistoryManager {
             taskDiv.innerHTML = `
             <div class="flex items-center gap-3 min-w-0">
                 <div class="h-8 w-8 rounded ${colorClass} flex items-center justify-center">
-                    <span class="material-symbols-outlined text-[20px]">${task.icon}</span>
+                    <span class="material-symbols-outlined text-[20px]">${this.escapeHtml(task.icon || "")}</span>
                 </div>
                 <div class="min-w-0">
                     <p class="text-sm font-medium truncate text-gray-800 dark:text-gray-100">
-                        ${task.name}
+                        ${this.escapeHtml(task.name)}
                     </p>
                 </div>
             </div>

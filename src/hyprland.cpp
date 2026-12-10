@@ -1,8 +1,11 @@
 #include "hyprland.hpp"
+#include "ipc_line.hpp"
+#include <sys/eventfd.h>
 
 #include <spdlog/spdlog.h>
 
 #include <cerrno>
+#include <charconv>
 #include <cstring>
 
 #include <poll.h>
@@ -92,7 +95,7 @@ bool HyprlandIPC::ConnectStreamFd(int &fd) {
         return true;
     }
 
-    const int new_fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+    const int new_fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (new_fd < 0) {
         spdlog::error("Failed to create Hyprland IPC socket: {}", std::strerror(errno));
         return false;
@@ -146,48 +149,6 @@ bool HyprlandIPC::SendAll(int fd, const void *data, std::size_t size) {
 }
 
 // ─────────────────────────────────────
-bool HyprlandIPC::ReadLine(int fd, std::string &out_line, std::string &buffer,
-                           std::chrono::milliseconds timeout) {
-    out_line.clear();
-
-    const auto find_newline = [&buffer]() -> std::size_t { return buffer.find('\n'); };
-
-    if (auto pos = find_newline(); pos != std::string::npos) {
-        out_line = buffer.substr(0, pos);
-        buffer.erase(0, pos + 1);
-        return true;
-    }
-
-    pollfd pfd;
-    pfd.fd = fd;
-    pfd.events = POLLIN;
-    pfd.revents = 0;
-
-    const int rc = ::poll(&pfd, 1, static_cast<int>(timeout.count()));
-    if (rc <= 0) {
-        return false;
-    }
-
-    if ((pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
-        return false;
-    }
-
-    char tmp[4096];
-    const ssize_t n = ::recv(fd, tmp, sizeof(tmp), 0);
-    if (n <= 0) {
-        return false;
-    }
-
-    buffer.append(tmp, static_cast<std::size_t>(n));
-
-    if (auto pos = find_newline(); pos != std::string::npos) {
-        out_line = buffer.substr(0, pos);
-        buffer.erase(0, pos + 1);
-        return true;
-    }
-
-    return false;
-}
 
 // ─────────────────────────────────────
 std::string HyprlandIPC::EventNameFromLine(const std::string &line) {
@@ -296,83 +257,32 @@ HyprlandIPC::SendJsonRequest(const std::string &rq, std::chrono::milliseconds ti
 }
 
 // ─────────────────────────────────────
-std::optional<std::pair<std::string, std::string>>
-HyprlandIPC::GetActiveClassAndTitle(std::chrono::milliseconds timeout) const {
-    // Prefer the direct activewindow query.
-    if (auto j = SendJsonRequest("activewindow", timeout); j.has_value() && j->is_object()) {
-        std::string cls;
-        std::string title;
-        if (j->contains("class") && (*j)["class"].is_string()) {
-            cls = (*j)["class"].get<std::string>();
-        }
-        if (j->contains("title") && (*j)["title"].is_string()) {
-            title = (*j)["title"].get<std::string>();
-        }
-        if (!cls.empty() || !title.empty()) {
-            return std::make_pair(cls, title);
-        }
+FocusedWindow HyprlandIPC::GetFocusedWindow() const {
+    FocusedWindow window;
+    const auto response = SendJsonRequest("activewindow");
+    if (!response || !response->is_object()) return window;
+    if (response->empty()) {
+        window.status = WindowStatus::NoWindow;
+        return window;
     }
-
-    // Fallback similar to Waybar:
-    // - activeworkspace -> lastwindow, lastwindowtitle
-    // - clients -> find matching address -> class/title
-    const auto ws = SendJsonRequest("activeworkspace", timeout);
-    if (!ws.has_value() || !ws->is_object()) {
-        return std::nullopt;
+    for (const auto *field : {"class", "title"}) {
+        if (auto it = response->find(field); it != response->end() && it->is_string())
+            (field[0] == 'c' ? window.app_id : window.title) = it->get<std::string>();
     }
-
-    std::string lastWindow;
-    std::string lastTitle;
-    if (ws->contains("lastwindow") && (*ws)["lastwindow"].is_string()) {
-        lastWindow = (*ws)["lastwindow"].get<std::string>();
+    if (auto it = response->find("address"); it != response->end() && it->is_string()) {
+        const auto &address = it->get_ref<const std::string &>();
+        if (address.starts_with("0x"))
+            std::from_chars(address.data() + 2, address.data() + address.size(), window.window_id, 16);
     }
-    if (ws->contains("lastwindowtitle") && (*ws)["lastwindowtitle"].is_string()) {
-        lastTitle = (*ws)["lastwindowtitle"].get<std::string>();
-    }
-
-    if (lastWindow.empty() && lastTitle.empty()) {
-        return std::nullopt;
-    }
-
-    if (!lastWindow.empty()) {
-        const auto clients = SendJsonRequest("clients", timeout);
-        if (clients.has_value() && clients->is_array()) {
-            for (const auto &c : *clients) {
-                if (!c.is_object()) {
-                    continue;
-                }
-                if (!c.contains("address") || !c["address"].is_string()) {
-                    continue;
-                }
-
-                if (c["address"].get<std::string>() != lastWindow) {
-                    continue;
-                }
-
-                std::string cls;
-                std::string title;
-                if (c.contains("class") && c["class"].is_string()) {
-                    cls = c["class"].get<std::string>();
-                }
-                if (c.contains("title") && c["title"].is_string()) {
-                    title = c["title"].get<std::string>();
-                }
-                if (title.empty()) {
-                    title = lastTitle;
-                }
-                return std::make_pair(cls, title);
-            }
-        }
-    }
-
-    // Final fallback: return whatever title we got.
-    return std::make_pair(std::string{}, lastTitle);
+    window.valid = !window.app_id.empty() || !window.title.empty() || window.window_id >= 0;
+    if (window.valid) window.status = WindowStatus::Focused;
+    return window;
 }
 
 // ─────────────────────────────────────
 bool HyprlandIPC::StartEventStream(std::function<void(const std::string &event)> callback,
                                    std::vector<std::string> only_events,
-                                   std::chrono::milliseconds reconnect_delay) {
+                                   std::function<void()> on_disconnect) {
     if (m_StreamRunning.load()) {
         return true;
     }
@@ -386,16 +296,19 @@ bool HyprlandIPC::StartEventStream(std::function<void(const std::string &event)>
         return false;
     }
 
+    m_StreamCancel = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    if (m_StreamCancel < 0) return false;
     m_StopStream.store(false);
     m_StreamRunning.store(true);
 
     m_StreamThread =
-        std::thread([this, callback, only_events = std::move(only_events), reconnect_delay]() {
+        std::thread([this, callback, only_events = std::move(only_events), on_disconnect = std::move(on_disconnect)]() {
             while (!m_StopStream.load()) {
                 CloseFd(m_StreamFd);
 
                 if (!ConnectStreamFd(m_StreamFd)) {
-                    std::this_thread::sleep_for(reconnect_delay);
+                    pollfd cancel{m_StreamCancel, POLLIN, 0};
+                    poll(&cancel, 1, 1000);
                     continue;
                 }
 
@@ -403,7 +316,7 @@ bool HyprlandIPC::StartEventStream(std::function<void(const std::string &event)>
                 std::string line;
 
                 while (!m_StopStream.load()) {
-                    if (!ReadLine(m_StreamFd, line, buffer, std::chrono::milliseconds(30000))) {
+                    if (!ReadIpcLine(m_StreamFd, line, buffer, std::chrono::milliseconds(-1), m_StreamCancel)) {
                         break; // reconnect
                     }
 
@@ -427,7 +340,9 @@ bool HyprlandIPC::StartEventStream(std::function<void(const std::string &event)>
 
                 CloseFd(m_StreamFd);
                 if (!m_StopStream.load()) {
-                    std::this_thread::sleep_for(reconnect_delay);
+                    if (on_disconnect) on_disconnect();
+                    pollfd cancel{m_StreamCancel, POLLIN, 0};
+                    poll(&cancel, 1, 1000);
                 }
             }
 
@@ -441,12 +356,17 @@ bool HyprlandIPC::StartEventStream(std::function<void(const std::string &event)>
 // ─────────────────────────────────────
 void HyprlandIPC::StopEventStream() {
     m_StopStream.store(true);
+    if (m_StreamCancel >= 0) {
+        const std::uint64_t wake = 1;
+        (void)write(m_StreamCancel, &wake, sizeof(wake));
+    }
 
     if (m_StreamThread.joinable()) {
         m_StreamThread.join();
     }
 
     CloseFd(m_StreamFd);
+    CloseFd(m_StreamCancel);
     m_StreamRunning.store(false);
 }
 

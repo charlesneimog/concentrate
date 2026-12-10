@@ -21,7 +21,7 @@
         <link rel="stylesheet" href="/style.css" />
     </head>
     <body
-        class="font-display bg-white dark:bg-gray-900 text-gray-900 dark:text-white antialiased overflow-hidden h-screen flex"
+        class="font-display bg-white dark:bg-gray-900 text-gray-900 dark:text-white antialiased overflow-hidden h-screen flex flex-col md:flex-row"
     >
         <aside
             class="w-64 shadow-sm dark:shadow-md border-gray-200 dark:border-gray-700 flex-shrink-0 flex flex-col bg-white dark:bg-gray-800 z-20 hidden md:flex"
@@ -66,6 +66,10 @@
                 >
                     <span class="material-symbols-outlined dark:text-primary-dark">timer</span>
                     <span class="text-sm dark:text-white">Pomodoro</span>
+                </a>
+                <a class="nav-link flex items-center gap-3 px-3 py-2.5 rounded-lg group transition-all" href="#behavior" data-view="behavior">
+                    <span class="material-symbols-outlined dark:text-primary-dark" aria-hidden="true">insights</span>
+                    <span class="text-sm dark:text-white">Behavior</span>
                 </a>
             </nav>
 
@@ -129,6 +133,12 @@
                 </div>
             </div>
         </aside>
+        <nav aria-label="Dashboard" class="flex md:hidden gap-2 p-2 border-b border-gray-200 dark:border-gray-700">
+            <a href="#tasks" data-view="tasks" class="nav-link rounded px-2 py-1">Tasks</a>
+            <a href="#history" data-view="history" class="nav-link rounded px-2 py-1">History</a>
+            <a href="#pomodoro" data-view="pomodoro" class="nav-link rounded px-2 py-1">Pomodoro</a>
+            <a href="#behavior" data-view="behavior" class="nav-link rounded px-2 py-1">Behavior</a>
+        </nav>
         <main class="flex-1 flex flex-col min-w-0 overflow-y-auto bg-white dark:bg-gray-900 relative">
             <div id="view-tasks" class="flex flex-col min-w-0">
                 <header
@@ -764,6 +774,117 @@
                     <div id="history-list" class="space-y-4"></div>
                 </section>
             </div>
+            <section id="view-behavior" class="behavior-view hidden" aria-labelledby="behavior-title">
+                <header class="behavior-header">
+                    <div>
+                        <h2 id="behavior-title" class="text-3xl font-bold tracking-tight">Behavior</h2>
+                        <p id="behavior-context" class="behavior-muted mt-1">Waiting for activity</p>
+                    </div>
+                    <div class="behavior-actions">
+                        <span id="behavior-connection" class="behavior-muted" role="status"></span>
+                        <button id="behavior-privacy" type="button" class="behavior-button">Privacy pause</button>
+                    </div>
+                </header>
+
+                <div class="behavior-metrics">
+                    <div><span>Estimated state</span><strong id="behavior-state">Unknown</strong></div>
+                    <div><span>Task alignment</span><strong id="behavior-alignment">—</strong></div>
+                    <div><span>Model confidence</span><strong id="behavior-confidence">—</strong></div>
+                    <div><span>Next distraction / switch</span><strong id="behavior-risk">—</strong></div>
+                </div>
+
+                <div class="behavior-grid">
+                    <article class="behavior-card">
+                        <div class="behavior-heading">
+                            <h3>Activity patterns</h3>
+                            <label>Window <select id="behavior-window"></select></label>
+                        </div>
+                        <dl id="behavior-features" class="behavior-details"></dl>
+                        <p id="behavior-anomaly" class="behavior-muted" role="status"></p>
+                    </article>
+                    <article class="behavior-card">
+                        <div class="behavior-heading">
+                            <h3>State transitions</h3>
+                            <label>From <select id="behavior-from"></select></label>
+                        </div>
+                        <canvas id="behavior-graph" class="behavior-graph" role="img" aria-label="Outgoing probabilities for the selected state"></canvas>
+                        <p id="behavior-graph-note" class="behavior-muted"></p>
+                    </article>
+                    <article class="behavior-card behavior-wide">
+                        <div class="behavior-heading">
+                            <h3>Transition probabilities</h3>
+                            <label>Forecast steps <select id="behavior-steps"></select></label>
+                        </div>
+                        <p id="behavior-forecast" class="behavior-muted"></p>
+                        <div class="behavior-scroll">
+                            <table id="behavior-matrix" class="behavior-table" aria-label="Transition probability matrix"></table>
+                        </div>
+                    </article>
+                    <article class="behavior-card behavior-wide">
+                        <div class="behavior-heading">
+                            <h3>Behavior timeline</h3>
+                            <label>Timeline day <select id="behavior-day"></select></label>
+                        </div>
+                        <p id="behavior-summary" class="behavior-muted"></p>
+                        <div id="behavior-week" class="behavior-week" aria-label="Daily behavior over the past seven days"></div>
+                        <div id="behavior-timeline" class="behavior-timeline" aria-label="Selected day timeline"></div>
+                        <div id="behavior-legend" class="behavior-legend"></div>
+                        <div id="behavior-recent" class="behavior-scroll"></div>
+                    </article>
+                    <article class="behavior-card behavior-wide">
+                        <h3>Interventions</h3>
+                        <p id="behavior-outcomes" class="behavior-muted"></p>
+                        <div id="behavior-interventions" class="behavior-scroll"></div>
+                    </article>
+                    <details id="behavior-configuration" class="behavior-card behavior-wide">
+                        <summary>Behavior settings</summary>
+                        <form id="behavior-form">
+                            <fieldset>
+                                <legend>Learning</legend>
+                                <label><input type="checkbox" name="learning_enabled"> Learn and record behavior</label>
+                                <label>Transition weight <input type="number" name="model.learning_rate" min=".01" max="5" step=".01" required></label>
+                                <label>Half-life in days (0 for no decay) <input type="number" name="model.half_life_days" min="0" max="365" step="any" required></label>
+                                <label>Minimum samples <input type="number" name="model.minimum_samples" min="1" max="1000" required></label>
+                                <label>Samples per context <input type="number" name="model.context_minimum_samples" min="2" max="2000" required></label>
+                                <label>Laplace smoothing <input type="number" name="model.smoothing" min=".01" max="20" step="any" required></label>
+                                <label>Baseline learning rate <input type="number" name="baseline_rate" min=".01" max="1" step=".01" required></label>
+                                <label>Observation windows (minutes) <input name="observation_windows" required></label>
+                            </fieldset>
+                            <fieldset>
+                                <legend>Context</legend>
+                                <label><input type="checkbox" name="model.time_of_day"> Time of day</label>
+                                <label><input type="checkbox" name="model.weekday"> Weekday</label>
+                                <label><input type="checkbox" name="model.project"> Project</label>
+                                <label><input type="checkbox" name="model.category"> Task category</label>
+                                <label><input type="checkbox" name="model.pomodoro"> Pomodoro activity</label>
+                            </fieldset>
+                            <fieldset>
+                                <legend>Notifications</legend>
+                                <label><input type="checkbox" name="notifications.enabled"> Enable adaptive notifications</label>
+                                <label>Minimum confidence <input type="number" name="notifications.confidence" min=".1" max=".99" step=".01" required></label>
+                                <label>Distraction delay (seconds) <input type="number" name="notifications.distraction_seconds" min="30" max="3600" required></label>
+                                <label>Cooldown (minutes) <input type="number" name="notifications.cooldown_minutes" min="1" max="180" required></label>
+                                <label>Hourly limit <input type="number" name="notifications.hourly_limit" min="1" max="10" required></label>
+                                <label>Daily limit <input type="number" name="notifications.daily_limit" min="1" max="24" required></label>
+                            </fieldset>
+                            <fieldset>
+                                <legend>Privacy and inactivity</legend>
+                                <label><input type="checkbox" name="store_window_titles"> Store future window titles in activity history</label>
+                                <label>Keep behavioral history (days) <input type="number" name="retention_days" min="1" max="365" required></label>
+                                <label>Idle threshold (seconds) <input type="number" name="idle_seconds" min="30" max="3600" required></label>
+                                <label>Resume ordinary pauses after (minutes, 0 for manual) <input type="number" name="auto_resume_minutes" min="0" max="1440" required></label>
+                            </fieldset>
+                            <div class="behavior-actions">
+                                <button class="behavior-button behavior-primary" type="submit">Save settings</button>
+                                <button class="behavior-button" type="button" data-model-action="reset">Reset model</button>
+                                <button class="behavior-button" type="button" data-model-action="retrain">Retrain from recorded transitions</button>
+                                <button class="behavior-button behavior-danger" type="button" data-model-action="delete">Delete learned data</button>
+                            </div>
+                        </form>
+                    </details>
+                </div>
+                <p id="behavior-message" class="behavior-muted" role="status"></p>
+            </section>
         </main>
 
         <aside
@@ -1126,7 +1247,7 @@
                             </button>
                         </div>
                     </div>
-                    <p id="anytype-config-status" class="text-xs text-gray-500"></p>
+                    <p id="anytype-config-status" role="status" class="text-xs text-gray-500"></p>
                 </div>
 
                 <div class="px-6 py-5 space-y-4">

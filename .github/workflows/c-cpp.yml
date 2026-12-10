@@ -32,7 +32,9 @@ jobs:
             libsqlite3-dev \
             libdbus-1-dev \
             libsecret-1-dev \
-            libsystemd-dev
+            libwayland-dev \
+            libwayland-bin \
+            wayland-protocols
 
       - name: Install tailwindcss
         shell: bash
@@ -62,6 +64,9 @@ jobs:
         shell: bash
         run: |
           cmake --build build --config ${{ env.BUILD_TYPE }}
+
+      - name: Test
+        run: ctest --test-dir build --output-on-failure
 
       - name: Install to staging folder
         shell: bash

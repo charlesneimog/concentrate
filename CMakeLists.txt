@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(concentrate VERSION 0.1.0 LANGUAGES CXX)
+project(concentrate VERSION 0.1.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -25,6 +25,21 @@ find_package(PkgConfig REQUIRED)
 set(HTTPLIB_USE_ZSTD_IF_AVAILABLE OFF)
 
 pkg_check_modules(PC_DBUS REQUIRED dbus-1)
+pkg_check_modules(WAYLAND_CLIENT REQUIRED IMPORTED_TARGET wayland-client)
+pkg_get_variable(WAYLAND_PROTOCOLS_DIR wayland-protocols pkgdatadir)
+find_program(WAYLAND_SCANNER wayland-scanner REQUIRED)
+set(IDLE_PROTOCOL "${WAYLAND_PROTOCOLS_DIR}/staging/ext-idle-notify/ext-idle-notify-v1.xml")
+if(NOT EXISTS "${IDLE_PROTOCOL}")
+    message(FATAL_ERROR "wayland-protocols with ext-idle-notify-v1 is required")
+endif()
+set(IDLE_PROTOCOL_HEADER "${CMAKE_CURRENT_BINARY_DIR}/ext-idle-notify-v1-client.h")
+set(IDLE_PROTOCOL_SOURCE "${CMAKE_CURRENT_BINARY_DIR}/ext-idle-notify-v1.c")
+add_custom_command(
+    OUTPUT "${IDLE_PROTOCOL_HEADER}" "${IDLE_PROTOCOL_SOURCE}"
+    COMMAND "${WAYLAND_SCANNER}" client-header "${IDLE_PROTOCOL}" "${IDLE_PROTOCOL_HEADER}"
+    COMMAND "${WAYLAND_SCANNER}" private-code "${IDLE_PROTOCOL}" "${IDLE_PROTOCOL_SOURCE}"
+    DEPENDS "${IDLE_PROTOCOL}"
+    VERBATIM)
 cpmaddpackage("gh:yhirose/cpp-httplib@0.30.1")
 cpmaddpackage("gh:nlohmann/json@3.11.3")
 cpmaddpackage("gh:gabime/spdlog@1.17.0")
@@ -41,23 +56,32 @@ add_definitions("-DCPPHTTPLIB_THREAD_POOL_COUNT=2")
 # ╭──────────────────────────────────────╮
 # │       concentrate executable        │
 # ╰──────────────────────────────────────╯
-add_executable(
-    concentrate
-    # app
-    src/main.cpp
-
-    # dynamic library
-    src/concentrate.cpp
-    src/tray.cpp
+add_library(concentrate_core STATIC
+    src/context_analyzer.cpp
+    src/behavior.cpp
+    src/behavior_store.cpp
+    src/markov.cpp
+    src/decision.cpp
+    src/adaptive.cpp
+    src/idle.cpp
+    ${IDLE_PROTOCOL_HEADER}
+    ${IDLE_PROTOCOL_SOURCE}
     src/secrets.cpp
     src/notification.cpp
     src/window.cpp
     src/niri.cpp
     src/hyprland.cpp
     src/anytype.cpp
-    src/hydration.cpp
     src/json.cpp
     src/sqlite.cpp)
+
+add_executable(concentrate
+    src/main.cpp
+    src/concentrate.cpp
+    src/server.cpp
+    src/live_updates.cpp
+    src/hydration.cpp
+    src/tray.cpp)
 
 # Find tailwindcss executable
 find_program(TAILWINDCSS_EXECUTABLE tailwindcss)
@@ -106,23 +130,34 @@ add_custom_target(
 
 add_dependencies(concentrate webfiles tailwindcss)
 
-target_include_directories(concentrate PRIVATE ${PC_DBUS_INCLUDE_DIRS})
-target_link_directories(concentrate PRIVATE ${PC_DBUS_LIBRARY_DIRS})
-target_compile_definitions(concentrate PRIVATE ${PC_DBUS_CFLAGS_OTHER})
+target_include_directories(concentrate_core PUBLIC src ${PC_DBUS_INCLUDE_DIRS}
+                                                          PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
+target_link_directories(concentrate_core PUBLIC ${PC_DBUS_LIBRARY_DIRS})
+target_compile_options(concentrate_core PRIVATE ${PC_DBUS_CFLAGS_OTHER})
+if(TARGET SQLite3::SQLite3)
+    set(CONCENTRATE_SQLITE_TARGET SQLite3::SQLite3)
+else()
+    set(CONCENTRATE_SQLITE_TARGET SQLite::SQLite3)
+endif()
+target_link_libraries(concentrate_core PUBLIC httplib::httplib nlohmann_json::nlohmann_json
+    ${CONCENTRATE_SQLITE_TARGET} PkgConfig::WAYLAND_CLIENT spdlog
+    ${PC_LIBSECRET_LIBRARIES} ${PC_DBUS_LIBRARIES})
+target_link_libraries(concentrate PRIVATE concentrate_core)
+target_compile_definitions(concentrate PRIVATE CONCENTRATE_VERSION="v${PROJECT_VERSION}")
 
-target_link_libraries(
-    concentrate
-    PRIVATE httplib::httplib
-            nlohmann_json::nlohmann_json #
-            SQLite::SQLite3
-            spdlog
-            # Others
-            ${PC_LIBSECRET_LIBRARIES}
-            ${PC_DBUS_LIBRARIES})
+include(CTest)
+if(BUILD_TESTING)
+    add_executable(concentrate-tests tests/behavior_test.cpp tests/anytype_test.cpp)
+    target_link_libraries(concentrate-tests PRIVATE concentrate_core)
+    add_test(NAME concentrate-unit COMMAND concentrate-tests)
+    find_package(Python3 COMPONENTS Interpreter)
+    if(Python3_Interpreter_FOUND)
+        add_test(NAME concentrate-service
+            COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/service_test.py $<TARGET_FILE:concentrate>)
+        set_tests_properties(concentrate-service PROPERTIES TIMEOUT 60)
+    endif()
+endif()
 
-target_compile_definitions(concentrate PRIVATE CONCENTRATE_VERSION=\"v${PROJECT_VERSION}\")
-
-target_compile_options(concentrate PRIVATE $<$<CONFIG:Release>:-O3 -march=native -DNDEBUG>)
 install(TARGETS concentrate RUNTIME DESTINATION bin)
 
 install(

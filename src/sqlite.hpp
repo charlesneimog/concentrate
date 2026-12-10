@@ -5,9 +5,17 @@
 
 #include <string>
 #include <array>
+#include <mutex>
 
 #include "json.hpp"
 #include "common.hpp"
+#include "decision.hpp"
+
+struct StoredTransition {
+    BehaviorTransition transition;
+    std::vector<MarkovCount> counts;
+    bool unusual = false;
+};
 
 class SQLite {
   public:
@@ -68,6 +76,29 @@ class SQLite {
     nlohmann::json GetPomodoroTodayStats();
     bool IncrementPomodoroFocusToday(int focusSeconds, std::string &error);
 
+    // Adaptive monitoring
+    nlohmann::json BehaviorValue(const std::string &key);
+    void SetBehaviorValue(const std::string &key, const nlohmann::json &value);
+    std::vector<BehaviorInterval> RecentBehavior(double now);
+    std::vector<MarkovCount> LoadMarkovCounts();
+    std::vector<BehaviorTransition> LoadBehaviorTransitions(double since);
+    void SaveBehavior(const std::vector<BehaviorInterval> &intervals,
+                      const std::vector<StoredTransition> &transitions,
+                      const nlohmann::json &baselines);
+    void ReplaceMarkovCounts(const std::vector<MarkovCount> &counts,
+                             const nlohmann::json &config = nullptr,
+                             std::optional<double> since = std::nullopt);
+    void ClearLearnedBehavior();
+    bool PruneBehavior(double before);
+    std::int64_t LogIntervention(const Intervention &intervention, bool trackOutcome);
+    std::optional<FeedbackRecord> RecordFeedback(std::int64_t id, FeedbackAction action, double at);
+    std::vector<Intervention> RecentInterventions(double since);
+    std::vector<FeedbackRecord> LoadInterventionFeedback(double since);
+    void RecordOutcome(std::int64_t id, std::string_view outcome, double at);
+    nlohmann::json BehaviorHistory(int days);
+
+    SQLite(const SQLite &) = delete;
+
   private:
     // Returns Unix epoch seconds (UTC) for local midnight N days ago.
     // days = 0 -> today at 00:00 local time
@@ -75,6 +106,7 @@ class SQLite {
     double GetLocalDayStartEpoch(int days);
 
     void Init();
+    void MigrateBehavior();
     void PrepareStatements();
     void UpsertCategory(const std::string &category, const nlohmann::json &allowedAppIds,
                         const nlohmann::json &allowedTitles);
@@ -82,6 +114,7 @@ class SQLite {
 
   private:
     sqlite3 *m_Db;
+    std::mutex m_DbMutex;
     std::string m_DbPath;
     JsonParse m_JsonParse;
 

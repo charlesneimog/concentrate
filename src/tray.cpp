@@ -147,12 +147,13 @@ TrayIcon::~TrayIcon() {
 }
 
 // ─────────────────────────────────────
-bool TrayIcon::Start(std::string title) {
+bool TrayIcon::Start(std::string title, std::function<void()> wake) {
     if (m_Started) {
         return true;
     }
 
     m_Title = std::move(title);
+    m_Wake = std::move(wake);
 
     // We may send DBus messages from the main thread while a dispatcher thread is running.
     // Enable libdbus internal locking.
@@ -208,29 +209,14 @@ bool TrayIcon::Start(std::string title) {
 
             // Wait a little for IO, then dispatch any pending messages.
             // This dispatch also delivers NameOwnerChanged to our filter.
-            dbus_connection_read_write_dispatch(conn, 250);
+            dbus_connection_read_write_dispatch(conn, 1000);
             dbus_connection_unref(conn);
 
-            // If nothing is happening, avoid a hot loop.
-            std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
     });
 
     spdlog::info("Tray: StatusNotifierItem exported as {}{}", m_BusName, kObjPath);
     return true;
-}
-
-// ─────────────────────────────────────
-void TrayIcon::Poll() {
-    DBusConnection *conn = AcquireConnRef();
-    if (!conn) {
-        return;
-    }
-
-    // Kept for API compatibility: do a quick non-blocking pump.
-    // The dedicated dispatcher thread is the primary mechanism.
-    dbus_connection_read_write_dispatch(conn, 0);
-    dbus_connection_unref(conn);
 }
 
 // ─────────────────────────────────────
@@ -254,6 +240,7 @@ void TrayIcon::SetTrayIcon(FocusState state) {
 
     m_FocusState = state;
     switch (state) {
+    case UNCLASSIFIED:
     case IDLE: {
         m_IconName = "concentrate";
         break;
@@ -403,6 +390,7 @@ DBusHandlerResult TrayIcon::HandleMessage(DBusConnection *conn, DBusMessage *msg
         dbus_message_is_method_call(msg, kIfaceSNI, "Scroll")) {
         if (dbus_message_is_method_call(msg, kIfaceSNI, "Activate")) {
             m_OpenUiRequested.store(true);
+            if (m_Wake) m_Wake();
         }
         // ContextMenu / SecondaryActivate should be handled by the host by showing our
         // DBusMenu from the Menu property. We intentionally do not trigger actions here.
@@ -488,7 +476,7 @@ void TrayIcon::EmitPropertiesChangedIconName() {
 
     DBusMessageIter dict;
     dbus_message_iter_open_container(&iter, DBUS_TYPE_ARRAY, "{sv}", &dict);
-    dict_append_string(&dict, "IconName", m_IconName.c_str());
+    dict_append_string(&dict, "IconName", m_IconName.load());
     dbus_message_iter_close_container(&iter, &dict);
 
     DBusMessageIter invalidated;
@@ -774,7 +762,7 @@ const char *TrayIcon::GetPropString(const char *prop) const {
         return "Active";
     }
     if (std::strcmp(prop, "IconName") == 0) {
-        return m_IconName.c_str();
+        return m_IconName.load();
     }
 
     return "";
@@ -1017,8 +1005,10 @@ void TrayIcon::ReplyMenuEvent(DBusConnection *conn, DBusMessage *msg) {
         (std::strcmp(eventId, "clicked") == 0 || std::strcmp(eventId, "activated") == 0)) {
         if (id == kMenuOpenUiId) {
             m_OpenUiRequested.store(true);
+            if (m_Wake) m_Wake();
         } else if (id == kMenuExitId) {
             m_ExitRequested.store(true);
+            if (m_Wake) m_Wake();
         }
     }
 

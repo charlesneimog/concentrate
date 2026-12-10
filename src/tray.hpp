@@ -3,6 +3,7 @@
 #include <dbus/dbus.h>
 #include <atomic>
 #include <mutex>
+#include <functional>
 #include <string>
 #include <thread>
 
@@ -14,8 +15,7 @@ class TrayIcon {
     ~TrayIcon();
 
     TrayIcon(const TrayIcon &) = delete;
-    bool Start(std::string title);
-    void Poll();
+    bool Start(std::string title, std::function<void()> wake);
     void SetTrayIcon(FocusState state);
 
     // Non-blocking, edge-triggered requests coming from tray interactions.
@@ -72,8 +72,9 @@ class TrayIcon {
     DBusConnection *m_Conn = nullptr;
     std::string m_BusName;
     std::string m_Title;
-    std::string m_IconName = "concentrate-unfocused";
+    std::atomic<const char *> m_IconName{"concentrate"};
     FocusState m_FocusState = IDLE;
+    std::function<void()> m_Wake;
     bool m_Started = false;
 
     std::atomic<bool> m_StopDispatch{false};

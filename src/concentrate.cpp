@@ -1,2077 +1,837 @@
 #include "concentrate.hpp"
 
-#include <string>
-#include <limits.h>
-#include <unistd.h>
-#include <thread>
-#include <chrono>
 #include <algorithm>
-#include <sys/wait.h>
+#include <cmath>
+#include <csignal>
+#include <cstdlib>
+#include <limits.h>
+#include <poll.h>
+#include <sys/eventfd.h>
+#include <sys/signalfd.h>
+#include <unistd.h>
 
-// ─────────────────────────────────────
-Concentrate::Concentrate(const unsigned port, const unsigned ping, LogLevel log_level)
-    : m_Port(port), m_Ping(ping) {
+using Json = nlohmann::json;
+using namespace std::chrono_literals;
 
-    if (log_level == LOG_DEBUG) {
-        spdlog::set_level(spdlog::level::debug);
-    } else if (log_level == LOG_INFO) {
-        spdlog::set_level(spdlog::level::info);
-    } else if (log_level == LOG_OFF) {
-        spdlog::set_level(spdlog::level::off);
+namespace {
+constexpr auto focusFlushEvery = 30s;
+constexpr auto behaviorSampleEvery = 15s;
+constexpr auto safetyPollEvery = 30s;
+
+double WallTime() {
+    return std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
+}
+
+std::string_view ModeName(MonitoringMode mode) {
+    switch (mode) {
+    case MonitoringMode::On: return "on";
+    case MonitoringMode::Off: return "off";
+    case MonitoringMode::PrivacyPause: return "privacy_pause";
     }
+    return "off";
+}
 
-    // Server
+Json WindowJson(const FocusedWindow &window, FocusState state) {
+    if (!window.valid) return Json::object();
+    return {{"window_id", window.window_id}, {"app_id", window.app_id}, {"title", window.title},
+            {"category", window.category}, {"focus_state", state}};
+}
+
+bool IsEditorWindow(const std::string &app) {
+    std::string lower = app;
+    std::ranges::transform(lower, lower.begin(), [](unsigned char c) { return std::tolower(c); });
+    static constexpr std::string_view terminals[]{"nvim", "neovim", "kitty", "alacritty",
+        "wezterm", "foot", "terminal", "konsole", "ghostty", "xterm", "tilix"};
+    return std::ranges::any_of(terminals, [&](auto name) { return lower.contains(name); });
+}
+
+std::vector<std::string> RuleStrings(const Json &row, const char *key) {
+    std::vector<std::string> values;
+    const auto list = row.find(key);
+    if (list != row.end() && list->is_array()) {
+        for (const auto &entry : *list) {
+            if (entry.is_string() && entry != "" && entry.get_ref<const std::string &>().size() <= 512)
+                values.push_back(entry.get<std::string>());
+        }
+    }
+    return values;
+}
+}
+
+Concentrate::Concentrate(unsigned port, unsigned ping, LogLevel logLevel,
+                         std::unique_ptr<LocalActivityInference> localInference)
+    : m_Port(port), m_Ping(ping), m_LocalInference(std::move(localInference)) {
+    spdlog::set_level(logLevel == LOG_DEBUG ? spdlog::level::debug :
+                      logLevel == LOG_INFO ? spdlog::level::info : spdlog::level::off);
+    dbus_threads_init_default();
     m_Root = GetBinaryPath();
-    if (!std::filesystem::exists(m_Root)) {
-        spdlog::error("Root does not exists: {}", m_Root.string());
-        exit(1);
-    }
-
-    std::filesystem::path dbpath = GetDBPath();
-
-    spdlog::info("Static WebSite Root, {}!", m_Root.string());
-    spdlog::info("DataBase path: {}!", dbpath.string());
-    spdlog::info("Serving on: http://localhost:{}", m_Port);
-
-    // Secrets
+    m_SQLite = std::make_unique<SQLite>(GetDBPath());
     m_Secrets = std::make_unique<Secrets>();
-    spdlog::info("Secrets manager initialized");
-
-    // Server
-    InitServer();
-
-    // SQlite
-    m_SQLite = std::make_unique<SQLite>(dbpath);
-    spdlog::info("SQLite database initialized");
-
-    // Anytype
+    m_Adaptive = std::make_unique<AdaptiveMonitor>(*m_SQLite, WallTime());
+    const auto mode = m_SQLite->BehaviorValue("monitoring_mode");
+    if (mode == "privacy_pause") m_Mode = MonitoringMode::PrivacyPause;
+    else if (mode == "off" || (mode.is_null() && m_Secrets->LoadSecret("monitoring_enabled") == "false"))
+        m_Mode = MonitoringMode::Off;
+    m_DisabledSince = Clock::now();
+    const auto savedTask = m_SQLite->BehaviorValue("current_task_id");
+    m_TaskId = savedTask.is_string() ? savedTask.get<std::string>() : m_Secrets->LoadSecret("current_task_id");
+    auto initialTask = std::make_shared<PlannedTask>();
+    initialTask->id = m_TaskId;
+    m_Task = std::move(initialTask);
+    const auto manual = m_SQLite->BehaviorValue("manual_rules");
+    if (manual.is_object() && manual.value("task", "") == m_TaskId && manual.contains("rules"))
+        m_ManualTask = std::make_shared<PlannedTask>(PlannedTask::FromTask(manual["rules"]));
     m_Anytype = std::make_unique<Anytype>();
-    spdlog::info("Anytype client initialized");
-
-    // Windows API (get AppID, Title)
-    m_Window = std::make_unique<Window>();
-    spdlog::info("Window API initialized");
-
-    // Prefer event-driven focus updates via Niri IPC EventStream; fall back to polling when not
-    // available.
-    if (m_Window && m_Window->StartEventStream([this]() {
-            // Avoid wake storms: if we're already dirty, the main loop will refresh soon anyway.
-            const bool wasDirty = m_FocusDirty.exchange(true, std::memory_order_relaxed);
-            if (!wasDirty) {
-                WakeScheduler();
-            }
-        })) {
-        m_EventDriven.store(true);
-        spdlog::info("Niri IPC event stream enabled (push mode)");
-    } else {
-        m_EventDriven.store(false);
-        spdlog::warn("Niri IPC event stream unavailable; falling back to polling mode");
-    }
-
-    // Notifications
-    m_Notification = std::make_unique<Notification>();
-    spdlog::info("Notification system initialized");
-
-    // Tray icon (DBus StatusNotifierItem)
-    m_Tray = std::make_unique<TrayIcon>();
-    if (m_Tray->Start("Concentrate")) {
-        m_Tray->SetTrayIcon(IDLE);
-        spdlog::info("Tray icon initialized");
-    } else {
-        spdlog::warn("Tray icon not available (no DBus watcher or session bus)");
-    }
-
-    // HydrationService
     m_Hydration = std::make_unique<HydrationService>();
-
-    // Time
-    std::string monitoring_str = m_Secrets->LoadSecret("monitoring_enabled");
-    m_MonitoringEnabled.store(monitoring_str.empty() ? true : (monitoring_str == "true"));
-
-    // monitoring
-    if (!m_MonitoringEnabled.load()) {
-        m_Notification->SendNotification("concentrate-off", "Concentrate",
-                                         "Apps monitoring is off");
-    }
-
-    UpdateAllowedApps();
+    m_Window = std::make_unique<Window>();
+    m_Notification = std::make_unique<Notification>();
+    m_Idle = std::make_unique<IdleMonitor>(m_Adaptive->Config().idleSeconds);
     RefreshDailyActivities();
+    UpdatePomodoro(m_SQLite->GetPomodoroState());
 
-    InitLoopState();
+    m_WakeFd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    if (m_WakeFd < 0) throw std::runtime_error("Could not create the scheduler event descriptor.");
+    sigset_t signals;
+    sigemptyset(&signals);
+    sigaddset(&signals, SIGTERM);
+    sigaddset(&signals, SIGINT);
+    pthread_sigmask(SIG_BLOCK, &signals, nullptr);
+    m_SignalFd = signalfd(-1, &signals, SFD_CLOEXEC | SFD_NONBLOCK);
+
+    m_Window->StartEventStream([this] {
+        if (!m_FocusDirty.exchange(true)) WakeScheduler();
+    }, [this] {
+        m_IpcBoundary.store(true);
+        m_FocusDirty.store(true);
+        WakeScheduler();
+    });
+    m_Tray = std::make_unique<TrayIcon>();
+    m_Tray->Start("Concentrate", [this] { WakeScheduler(); });
+
+    m_TaskWorker = std::jthread([this](std::stop_token stop) { RunTaskWorker(stop); });
+    if (!InitServer()) {
+        spdlog::error("Could not listen on localhost:{}", m_Port);
+        m_Shutdown = true;
+    } else {
+        spdlog::info("Serving Concentrate on http://127.0.0.1:{}", m_Port);
+    }
+}
+
+int Concentrate::Run() {
+    if (m_Shutdown) return 1;
     RunMainLoop();
+    return 0;
 }
 
-// ─────────────────────────────────────
 Concentrate::~Concentrate() {
-    FocusState lastStateSnapshot = IDLE;
-    std::chrono::steady_clock::time_point lastRecordSnapshot;
-    std::string lastAppIdSnapshot;
-    std::string lastTitleSnapshot;
-    std::string lastCategorySnapshot;
-    bool hasLastRecordSnapshot = false;
-
-    {
-        std::lock_guard<std::mutex> lock(m_GlobalMutex);
-        lastStateSnapshot = m_LastState.load();
-        lastRecordSnapshot = m_LastRecord;
-        lastAppIdSnapshot = m_LastAppId;
-        lastTitleSnapshot = m_LastTitle;
-        lastCategorySnapshot = m_LastCategory;
-        hasLastRecordSnapshot = m_HasLastRecord;
-    }
-
-    if (m_Window) {
-        m_Window->StopEventStream();
-    }
-
-    if (hasLastRecordSnapshot && lastStateSnapshot != IDLE) {
-        auto now = std::chrono::steady_clock::now();
-        const double startUnix = ToUnixTime(lastRecordSnapshot);
-        const double endUnix = ToUnixTime(now);
-        const double duration = endUnix - startUnix;
-        const std::string category =
-            lastCategorySnapshot.empty() ? "Uncategorized" : lastCategorySnapshot;
-
-        if (duration > 0.0) {
-            // Prefer closing the already-inserted open interval.
-            if (!m_SQLite->UpdateEventNew(lastAppIdSnapshot, lastTitleSnapshot, category, endUnix,
-                                          duration, lastStateSnapshot)) {
-                // Fallback: insert a final record so the session isn't lost.
-                m_SQLite->InsertEventNew(lastAppIdSnapshot, lastTitleSnapshot, category, startUnix,
-                                         endUnix, duration, lastStateSnapshot);
-            }
-            spdlog::info("Final focus event saved: state={}, app_id='{}', title='{}', "
-                         "category='{}', duration={}",
-                         static_cast<int>(lastStateSnapshot), lastAppIdSnapshot, lastTitleSnapshot,
-                         category, duration);
-        }
-    }
-
+    m_Live.Stop();
     m_Server.stop();
-    if (m_Thread.joinable()) {
-        m_Thread.join();
-    }
+    if (m_ServerThread.joinable()) m_ServerThread.join();
+    m_TaskWorker.request_stop();
+    m_TaskWork.notify_all();
+    if (m_TaskWorker.joinable()) m_TaskWorker.join();
+    m_Window->StopEventStream();
+    m_Tray.reset();
+    if (m_SignalFd >= 0) close(m_SignalFd);
+    if (m_WakeFd >= 0) close(m_WakeFd);
 }
 
-// ─────────────────────────────────────
-void Concentrate::InitLoopState() {
-    const auto now = std::chrono::steady_clock::now();
-
-    // Hydration
-    m_HydrationIntervalMinutes = 10.0;
-    const double dailyLiters = m_Hydration ? m_Hydration->GetLiters() : 0.0;
-    if (dailyLiters > 0.0) {
-        m_LitersPerReminder = dailyLiters / (10.0 * 60.0 / m_HydrationIntervalMinutes);
-    } else {
-        m_LitersPerReminder = 0.0;
-    }
-    m_LastHydrationNotification =
-        now - std::chrono::minutes(static_cast<int>(m_HydrationIntervalMinutes));
-    m_LastClimateUpdate = now;
-
-    // Monitoring disabled reminder
-    m_LastMonitoringNotification = now - std::chrono::minutes(10);
-
-    // Monitoring auto-enable tracking
-    m_MonitoringDisabledStreak = !m_MonitoringEnabled.load();
-    m_MonitoringDisabledSince = now;
-
-    // Tracking model state
-    m_HasOpenInterval = false;
-    m_OpenState = IDLE;
-    m_IntervalStart = now;
-    m_LastDbFlush = now;
-    m_OpenAppId.clear();
-    m_OpenTitle.clear();
-    m_OpenCategory.clear();
-
-    m_HasOpenMonitoringInterval = false;
-    m_OpenMonitoringState = MONITORING_ENABLE;
-    m_MonitoringIntervalStart = now;
-    m_LastMonitoringDbFlush = now;
-
-    // Unfocused warning
-    m_InUnfocusedStreak = false;
-    m_UnfocusedSince = now;
-    m_LastUnfocusedWarningAt = now;
-
-    // Focus refresh timing
-    m_LastFocusQueryAt = now - std::chrono::seconds(m_Ping);
-
-    // Tray polling
-    m_NextTrayPollAt = now;
-
-    // Last tracked interval snapshot
-    {
-        std::lock_guard<std::mutex> lock(m_GlobalMutex);
-        m_LastState.store(IDLE);
-        m_LastAppId.clear();
-        m_LastTitle.clear();
-        m_LastCategory.clear();
-        m_HasLastRecord = false;
-    }
+double Concentrate::ToUnixTime(Time now) const {
+    return m_EpochOffset + std::chrono::duration<double>(now.time_since_epoch()).count();
 }
 
-// ─────────────────────────────────────
-void Concentrate::RefreshFocusSnapshotIfNeeded(std::chrono::steady_clock::time_point now,
-                                               bool eventDriven) {
-    bool shouldRefreshFocus = false;
-    if (eventDriven) {
-        shouldRefreshFocus = m_FocusDirty.exchange(false);
-        if (!shouldRefreshFocus && (now - m_LastFocusQueryAt) >= kSafetyPollEvery) {
-            shouldRefreshFocus = true;
-        }
-    } else {
-        // In polling mode, m_FocusDirty must not force the scheduler to wake continuously.
-        m_FocusDirty.store(false);
-        if ((now - m_LastFocusQueryAt) >= std::chrono::seconds(m_Ping)) {
-            shouldRefreshFocus = true;
-        }
-    }
-
-    if (!shouldRefreshFocus) {
-        return;
-    }
-
-    m_LastFocusQueryAt = now;
-    FocusedWindow fresh = m_Window ? m_Window->GetFocusedWindow() : FocusedWindow{};
-    {
-        std::lock_guard<std::mutex> lock(m_GlobalMutex);
-        m_Fw = fresh;
-    }
-}
-
-// ─────────────────────────────────────
-FocusedWindow Concentrate::LoadFocusedWindowSnapshot() {
-    std::lock_guard<std::mutex> lock(m_GlobalMutex);
-    return m_Fw;
-}
-
-// ─────────────────────────────────────
-FocusState Concentrate::ComputeFocusStateAndPersist(FocusedWindow &fw_local) {
-    if (m_SpecialProjectFocused) {
-        fw_local.app_id = m_SpecialAppId;
-        fw_local.title = m_SpecialProjectTitle;
-        spdlog::debug("Special project focus override: app_id='{}', title='{}'", fw_local.app_id,
-                      fw_local.title);
-    }
-
-    FocusState currentState = AmIFocused(fw_local);
-
-    // Persist category/state adjustments back to the shared snapshot used by the web API.
-    {
-        std::lock_guard<std::mutex> lock(m_GlobalMutex);
-        m_Fw = fw_local;
-    }
-
-    return currentState;
-}
-
-// ─────────────────────────────────────
-void Concentrate::HandleMonitoringToggleSplit(std::chrono::steady_clock::time_point now) {
-    const bool monitoringToggled = m_MonitoringTogglePending.exchange(false);
-    if (!monitoringToggled || !m_HasOpenMonitoringInterval) {
-        return;
-    }
-
-    const double endUnix = ToUnixTime(now);
-    const double startUnix = ToUnixTime(m_MonitoringIntervalStart);
-    const double duration = endUnix - startUnix;
-    if (duration > 0.0) {
-        if (!m_SQLite->UpdateMonitoringSession(endUnix, duration, m_OpenMonitoringState)) {
-            m_SQLite->InsertMonitoringSession(startUnix, endUnix, duration, m_OpenMonitoringState);
-        }
-    }
-    m_HasOpenMonitoringInterval = false;
-}
-
-// ─────────────────────────────────────
-void Concentrate::MaybeNotifyMonitoringDisabled(std::chrono::steady_clock::time_point now,
-                                                bool monitoringEnabledNow) {
-    if (monitoringEnabledNow) {
-        return;
-    }
-    if (now - m_LastMonitoringNotification >= std::chrono::minutes(1)) {
-        if (m_Notification) {
-            m_Notification->SendNotification("concentrate-off", "Concentrate",
-                                             "Application monitoring is currently disabled.");
-        }
-        m_LastMonitoringNotification = now;
-    }
-}
-
-// ─────────────────────────────────────
-void Concentrate::CloseOpenMonitoringInterval(std::chrono::steady_clock::time_point now) {
-    if (!m_HasOpenMonitoringInterval) {
-        return;
-    }
-
-    const double endUnix = ToUnixTime(now);
-    const double startUnix = ToUnixTime(m_MonitoringIntervalStart);
-    const double duration = endUnix - startUnix;
-    if (duration > 0.0) {
-        if (!m_SQLite->UpdateMonitoringSession(endUnix, duration, m_OpenMonitoringState)) {
-            m_SQLite->InsertMonitoringSession(startUnix, endUnix, duration, m_OpenMonitoringState);
-        }
-    }
-    m_HasOpenMonitoringInterval = false;
-}
-
-// ─────────────────────────────────────
-void Concentrate::UpdateMonitoringSession(std::chrono::steady_clock::time_point now,
-                                          bool monitoringEnabledNow) {
-    const MonitoringState desired = monitoringEnabledNow ? MONITORING_ENABLE : MONITORING_DISABLE;
-
-    if (!m_HasOpenMonitoringInterval) {
-        m_HasOpenMonitoringInterval = true;
-        m_OpenMonitoringState = desired;
-        m_MonitoringIntervalStart = now;
-        m_LastMonitoringDbFlush = now;
-
-        const double startUnix = ToUnixTime(m_MonitoringIntervalStart);
-        m_SQLite->InsertMonitoringSession(startUnix, startUnix, 0.0, m_OpenMonitoringState);
-        return;
-    }
-
-    if (desired != m_OpenMonitoringState) {
-        CloseOpenMonitoringInterval(now);
-
-        m_HasOpenMonitoringInterval = true;
-        m_OpenMonitoringState = desired;
-        m_MonitoringIntervalStart = now;
-        m_LastMonitoringDbFlush = now;
-
-        const double startUnix2 = ToUnixTime(m_MonitoringIntervalStart);
-        m_SQLite->InsertMonitoringSession(startUnix2, startUnix2, 0.0, m_OpenMonitoringState);
-        return;
-    }
-
-    if (now - m_LastMonitoringDbFlush >= kDbFlushEvery) {
-        const double endUnix = ToUnixTime(now);
-        const double startUnix = ToUnixTime(m_MonitoringIntervalStart);
-        const double duration = endUnix - startUnix;
-        if (duration > 0.0) {
-            m_SQLite->UpdateMonitoringSession(endUnix, duration, m_OpenMonitoringState);
-        }
-        m_LastMonitoringDbFlush = now;
-    }
-}
-
-// ─────────────────────────────────────
-void Concentrate::CloseOpenFocusInterval(std::chrono::steady_clock::time_point now,
-                                         const char *reasonForLog) {
-    if (!m_HasOpenInterval || m_OpenState == IDLE) {
-        return;
-    }
-
-    const double endUnix = ToUnixTime(now);
-    const double startUnix = ToUnixTime(m_IntervalStart);
-    const double duration = endUnix - startUnix;
-
-    if (duration > 0.0) {
-        if (!m_SQLite->UpdateEventNew(m_OpenAppId, m_OpenTitle, m_OpenCategory, endUnix, duration,
-                                      m_OpenState)) {
-            m_SQLite->InsertEventNew(m_OpenAppId, m_OpenTitle, m_OpenCategory, startUnix, endUnix,
-                                     duration, m_OpenState);
-        }
-        spdlog::info("Focus event closed ({}): state={}, app_id='{}', title='{}', duration={}",
-                     reasonForLog ? reasonForLog : "closed", static_cast<int>(m_OpenState),
-                     m_OpenAppId, m_OpenTitle, duration);
-    }
-}
-
-// ─────────────────────────────────────
-void Concentrate::ResetOpenFocusIntervalToIdle() {
-    m_HasOpenInterval = false;
-    m_OpenState = IDLE;
-    m_OpenAppId.clear();
-    m_OpenTitle.clear();
-    m_OpenCategory.clear();
-}
-
-// ─────────────────────────────────────
-void Concentrate::ResetOpenMonitoringInterval() {
-    m_HasOpenMonitoringInterval = false;
-}
-
-// ─────────────────────────────────────
-void Concentrate::ResetLastTrackedSnapshot(FocusState state) {
-    std::lock_guard<std::mutex> lock(m_GlobalMutex);
-    m_LastState.store(state);
-    m_LastAppId.clear();
-    m_LastTitle.clear();
-    m_LastCategory.clear();
-    m_HasLastRecord = false;
-}
-
-// ─────────────────────────────────────
-void Concentrate::UpdateUnfocusedWarning(std::chrono::steady_clock::time_point now,
-                                         FocusState currentState) {
-    if (currentState == UNFOCUSED) {
-        if (!m_InUnfocusedStreak) {
-            m_InUnfocusedStreak = true;
-            m_UnfocusedSince = now;
-            m_LastUnfocusedWarningAt = now;
-            return;
-        }
-
-        if ((now - m_UnfocusedSince) >= kUnfocusedWarnEvery &&
-            (now - m_LastUnfocusedWarningAt) >= kUnfocusedWarnEvery) {
-            if (m_Notification) {
-                m_Notification->SendNotification(
-                    "concentrate-unfocused", "Concentrate",
-                    "Focus: you've been unfocused for more than 15 seconds.");
-            }
-            m_LastUnfocusedWarningAt = now;
-        }
-        return;
-    }
-
-    // Reset streak when focused or idle.
-    m_InUnfocusedStreak = false;
-    m_UnfocusedSince = now;
-    m_LastUnfocusedWarningAt = now;
-}
-
-// ─────────────────────────────────────
-void Concentrate::EnsureTaskCategory() {
-    if (!m_CurrentTaskCategory.empty()) {
-        return;
-    }
-    m_CurrentTaskCategory = "Uncategorized";
-    spdlog::debug("Current task category defaulted to '{}'", m_CurrentTaskCategory);
-}
-
-// ─────────────────────────────────────
-void Concentrate::UpdateClimateIfDue(std::chrono::steady_clock::time_point now) {
-    if (!m_Hydration) {
-        return;
-    }
-    if (now - m_LastClimateUpdate < std::chrono::hours(3)) {
-        return;
-    }
-    spdlog::info("Updating location and weather info...");
-    try {
-        m_Hydration->GetLocation();
-        m_Hydration->GetHydrationRecommendation();
-    } catch (const std::exception &e) {
-        spdlog::warn("Failed to update location/climate: {}", e.what());
-    }
-    m_LastClimateUpdate = now;
-}
-
-// ─────────────────────────────────────
-void Concentrate::UpdateHydrationIfDue(std::chrono::steady_clock::time_point now,
-                                       FocusState currentState) {
-    if (!m_Notification || !m_SQLite) {
-        return;
-    }
-    if (currentState == IDLE) {
-        return;
-    }
-    
-    if (now - m_LastHydrationNotification <
-        std::chrono::minutes(static_cast<int>(m_HydrationIntervalMinutes))) {
-        return;
-    }
-
-    // const double roll = m_HydrationPromptChance(m_Rng);
-    // if (roll > 0.2) {
-    //     spdlog::debug("Hydration prompt skipped by 80% sampling (roll={:.3f})", roll);
-    //     m_LastHydrationNotification = now;
-    //     return;
-    // }
-
-    const std::string body =
-        fmt::format("Did you drink water? (~{:.2f} L since last reminder)", m_LitersPerReminder);
-
-    m_Notification->SendHydrationPrompt(
-        "dialog-question", "Hydration Check", body,
-        [this](const std::string &answer, double prompted_at, double answered_at) {
-            if (!m_SQLite) {
-                return;
-            }
-            m_SQLite->InsertHydrationResponse(answer, prompted_at, answered_at);
-            spdlog::info("Hydration response saved: {}", answer);
-        });
-
-    m_LastHydrationNotification = now;
-}
-
-// ─────────────────────────────────────
-void Concentrate::UpdateFocusInterval(std::chrono::steady_clock::time_point now,
-                                      FocusState currentState, const FocusedWindow &fw_local) {
-    const std::string currAppId = fw_local.app_id;
-    const std::string currTitle = fw_local.title;
-    const std::string currCategory = fw_local.category;
-
-    if (!m_HasOpenInterval) {
-        m_HasOpenInterval = true;
-        m_OpenState = currentState;
-        m_OpenAppId = currAppId;
-        m_OpenTitle = currTitle;
-        m_OpenCategory = currCategory;
-        m_IntervalStart = now;
-        m_LastDbFlush = now;
-
-        const double startUnix = ToUnixTime(m_IntervalStart);
-        m_SQLite->InsertEventNew(m_OpenAppId, m_OpenTitle, m_OpenCategory, startUnix, startUnix,
-                                 0.0, m_OpenState);
-        return;
-    }
-
-    const bool changed = (currentState != m_OpenState) || (currAppId != m_OpenAppId) ||
-                         (currTitle != m_OpenTitle) || (currCategory != m_OpenCategory);
-
-    if (changed) {
-        // Close previous interval with a final UPDATE.
-        CloseOpenFocusInterval(now, "changed");
-
-        // Start next interval and INSERT.
-        m_OpenState = currentState;
-        m_OpenAppId = currAppId;
-        m_OpenTitle = currTitle;
-        m_OpenCategory = currCategory;
-        m_IntervalStart = now;
-        m_LastDbFlush = now;
-
-        const double startUnix2 = ToUnixTime(m_IntervalStart);
-        m_SQLite->InsertEventNew(m_OpenAppId, m_OpenTitle, m_OpenCategory, startUnix2, startUnix2,
-                                 0.0, m_OpenState);
-        return;
-    }
-
-    if (now - m_LastDbFlush >= kDbFlushEvery) {
-        const double endUnix = ToUnixTime(now);
-        const double startUnix = ToUnixTime(m_IntervalStart);
-        const double duration = endUnix - startUnix;
-        if (duration > 0.0) {
-            m_SQLite->UpdateEventNew(m_OpenAppId, m_OpenTitle, m_OpenCategory, endUnix, duration,
-                                     m_OpenState);
-        }
-        m_LastDbFlush = now;
-    }
-}
-
-// ─────────────────────────────────────
-void Concentrate::PublishLastTrackedIntervalSnapshot() {
-    std::lock_guard<std::mutex> lock(m_GlobalMutex);
-    if (m_HasOpenInterval && m_OpenState != IDLE) {
-        m_LastRecord = m_IntervalStart;
-        m_LastState.store(m_OpenState);
-        m_LastAppId = m_OpenAppId;
-        m_LastTitle = m_OpenTitle;
-        m_LastCategory = m_OpenCategory;
-        m_HasLastRecord = true;
-        return;
-    }
-
-    m_LastState.store(IDLE);
-    m_LastAppId.clear();
-    m_LastTitle.clear();
-    m_LastCategory.clear();
-    m_HasLastRecord = false;
-}
-
-// ─────────────────────────────────────
-bool Concentrate::PumpTrayIfDue(std::chrono::steady_clock::time_point now, bool eventDriven) {
-    if (!m_Tray) {
-        return false;
-    }
-
-    const auto trayPollEvery = eventDriven ? std::chrono::seconds(1) : std::chrono::seconds(m_Ping);
-    if (now < m_NextTrayPollAt) {
-        return false;
-    }
-
-    m_Tray->Poll();
-    m_NextTrayPollAt = now + trayPollEvery;
-
-    if (m_Tray->TakeOpenUiRequested()) {
-        int result =
-            std::system(("xdg-open http://127.0.0.1:" + std::to_string(m_Port) + "/ &").c_str());
-        if (result != 0) {
-            spdlog::error("Failed to open browser");
-        }
-    }
-
-    if (m_Tray->TakeExitRequested()) {
-        spdlog::info("Exit requested from tray");
-        m_ShutdownRequested.store(true);
-        if (m_Window) {
-            m_Window->StopEventStream();
-        }
-        return true;
-    }
-
-    return false;
-}
-
-// ─────────────────────────────────────
-bool Concentrate::UpdateTray(std::chrono::steady_clock::time_point now, FocusState iconState,
-                             bool eventDriven) {
-    if (!m_Tray) {
-        return false;
-    }
-
-    m_Tray->SetTrayIcon(iconState);
-    return PumpTrayIfDue(now, eventDriven);
-}
-
-// ─────────────────────────────────────
-void Concentrate::WaitUntilNextDeadline(FocusState currentState, bool monitoringEnabledNow,
-                                        bool eventDriven) {
-    const auto now2 = std::chrono::steady_clock::now();
-    auto deadline = now2 + std::chrono::hours(24);
-
-    // Tray polling
-    if (m_Tray) {
-        deadline = std::min(deadline, m_NextTrayPollAt);
-    }
-
-    // Focus refresh cadence
-    if (!eventDriven) {
-        deadline = std::min(deadline, m_LastFocusQueryAt + std::chrono::seconds(m_Ping));
-    } else {
-        deadline = std::min(deadline, m_LastFocusQueryAt + kSafetyPollEvery);
-    }
-
-    // Hydration/climate
-    // These tasks are only processed when monitoring is enabled and we're not idle.
-    // In IDLE, their timestamps are not advanced, so including them here can create an
-    // always-expired deadline and cause a tight loop.
-    if (monitoringEnabledNow && currentState != IDLE) {
-        deadline = std::min(
-            deadline, m_LastHydrationNotification +
-                          std::chrono::minutes(static_cast<int>(m_HydrationIntervalMinutes)));
-        deadline = std::min(deadline, m_LastClimateUpdate + std::chrono::hours(3));
-    }
-
-    // Monitoring disabled reminder
-    if (!monitoringEnabledNow) {
-        deadline = std::min(deadline, m_LastMonitoringNotification + std::chrono::minutes(1));
-    }
-
-    // Periodic DB flushes
-    if (m_HasOpenInterval && m_OpenState != IDLE) {
-        deadline = std::min(deadline, m_LastDbFlush + kDbFlushEvery);
-    }
-    if (m_HasOpenMonitoringInterval) {
-        deadline = std::min(deadline, m_LastMonitoringDbFlush + kDbFlushEvery);
-    }
-
-    // Unfocused warning timing
-    if (currentState == UNFOCUSED) {
-        const auto nextWarn = !m_InUnfocusedStreak
-                                  ? (now2 + kUnfocusedWarnEvery)
-                                  : std::max(m_UnfocusedSince + kUnfocusedWarnEvery,
-                                             m_LastUnfocusedWarningAt + kUnfocusedWarnEvery);
-        deadline = std::min(deadline, nextWarn);
-    }
-
-    const auto seq = m_WakeupSeq.load(std::memory_order_relaxed);
-    std::unique_lock<std::mutex> lk(m_SchedulerMutex);
-    m_SchedulerCv.wait_until(lk, deadline, [&] {
-        if (m_ShutdownRequested.load()) {
-            return true;
-        }
-        if (m_WakeupSeq.load(std::memory_order_relaxed) != seq) {
-            return true;
-        }
-
-        // Only check focus dirty ONCE per wakeup sequence
-        // Don't keep checking it on spurious wakeups
-        return false;
-    });
-}
-
-// ─────────────────────────────────────
-void Concentrate::RunMainLoop() {
-    bool running = true;
-    while (running) {
-        const auto now = std::chrono::steady_clock::now();
-        if (m_Notification) {
-            m_Notification->Poll();
-        }
-        const bool eventDriven = m_EventDriven.load();
-        RefreshFocusSnapshotIfNeeded(now, eventDriven);
-
-        HandleMonitoringToggleSplit(now);
-        bool monitoringEnabledNow = m_MonitoringEnabled.load();
-
-        // Auto-enable monitoring if it stays disabled for too long.
-        if (!monitoringEnabledNow) {
-            if (!m_MonitoringDisabledStreak) {
-                m_MonitoringDisabledStreak = true;
-                m_MonitoringDisabledSince = now;
-            }
-
-            if ((now - m_MonitoringDisabledSince) >= std::chrono::minutes(15)) {
-                spdlog::warn("Monitoring disabled for >= 15 minutes; auto-enabling");
-                m_MonitoringEnabled.store(true);
-                m_MonitoringTogglePending.store(true, std::memory_order_relaxed);
-                HandleMonitoringToggleSplit(now);
-                if (m_Secrets) {
-                    m_Secrets->SaveSecret("monitoring_enabled", "true");
-                }
-                if (m_Notification) {
-                    m_Notification->SendNotification(
-                        "dialog-warning", "Monitoring Auto-Enabled",
-                        "Monitoring was disabled for a long time (15 minutes). Enabling it automatically.");
-                }
-                m_MonitoringDisabledStreak = false;
-                m_LastMonitoringNotification = now;
-                monitoringEnabledNow = true;
-            }
-        } else {
-            m_MonitoringDisabledStreak = false;
-        }
-
-        FocusedWindow fw_local = LoadFocusedWindowSnapshot();
-        FocusState currentState = ComputeFocusStateAndPersist(fw_local);
-
-        MaybeNotifyMonitoringDisabled(now, monitoringEnabledNow);
-
-
-        // IDLE: Always close any open focus interval AND any open monitoring interval.
-        // Monitoring time is NOT counted while idle.
-        if (currentState == IDLE) {
-            // Close any open focus interval (focus_log)
-            CloseOpenFocusInterval(now, "idle");
-            // Close any open monitoring interval (monitoring_log)
-            CloseOpenMonitoringInterval(now);
-            // Reset interval state
-            ResetOpenFocusIntervalToIdle();
-            ResetOpenMonitoringInterval();
-            ResetLastTrackedSnapshot(IDLE);
-            if (UpdateTray(now, IDLE, eventDriven)) {
-                break;
-            }
-            // Do NOT start a new monitoring session while idle
-            WaitUntilNextDeadline(currentState, monitoringEnabledNow, eventDriven);
-            continue;
-        }
-
-        // Monitoring sessions are recorded only when NOT idle.
-        UpdateMonitoringSession(now, monitoringEnabledNow);
-        if (!monitoringEnabledNow) {
-            // Reset unfocused streak tracking while monitoring is disabled.
-            m_InUnfocusedStreak = false;
-            m_UnfocusedSince = now;
-            m_LastUnfocusedWarningAt = now;
-
-            // Close any open interval before entering the disabled/idle state.
-            CloseOpenFocusInterval(now, "disabled");
-            ResetOpenFocusIntervalToIdle();
-            m_OpenState = DISABLE;
-            ResetLastTrackedSnapshot(DISABLE);
-
-            if (UpdateTray(now, DISABLE, eventDriven)) {
-                break;
-            }
-
-            WaitUntilNextDeadline(currentState, monitoringEnabledNow, eventDriven);
-            continue;
-        }
-
-        UpdateUnfocusedWarning(now, currentState);
-        EnsureTaskCategory();
-        UpdateClimateIfDue(now);
-        UpdateHydrationIfDue(now, currentState);
-
-        UpdateFocusInterval(now, currentState, fw_local);
-        PublishLastTrackedIntervalSnapshot();
-
-        if (UpdateTray(now, currentState, eventDriven)) {
-            break;
-        }
-
-        WaitUntilNextDeadline(currentState, monitoringEnabledNow, eventDriven);
-    }
-}
-
-// ─────────────────────────────────────
 void Concentrate::WakeScheduler() {
-    m_WakeupSeq.fetch_add(1, std::memory_order_relaxed);
-    m_SchedulerCv.notify_one();
+    const std::uint64_t wake = 1;
+    if (m_WakeFd >= 0) (void)write(m_WakeFd, &wake, sizeof(wake));
 }
 
-// ─────────────────────────────────────
-double Concentrate::ToUnixTime(std::chrono::steady_clock::time_point steady_tp) {
-    auto now_steady = std::chrono::steady_clock::now();
-    auto now_system = std::chrono::system_clock::now();
-
-    auto delta = steady_tp - now_steady;
-    auto system_tp = now_system + delta;
-
-    return std::chrono::duration<double>(system_tp.time_since_epoch()).count();
+void Concentrate::InputChanged() {
+    ++m_InputRevision;
+    WakeScheduler();
 }
 
-// ─────────────────────────────────────
-FocusState Concentrate::AmIFocused(FocusedWindow &Fw) {
-    // If the focused window is invalid (no app_id and no title), treat as IDLE
-    if (Fw.app_id.empty() && Fw.title.empty()) {
-        spdlog::debug("FOCUSED: IDLE (no app_id or title)");
-        Fw.category.clear();
-        m_CurrentLiveTaskCategory.clear();
-        spdlog::debug("Live category cleared (idle)");
-        return IDLE;
+void Concentrate::WaitUntilNextDeadline(Time deadline) {
+    const int wayland = m_Idle->PrepareWaylandRead();
+    pollfd events[] = {{m_WakeFd, POLLIN, 0}, {wayland, POLLIN, 0},
+        {m_Idle->LogindFd(), POLLIN, 0}, {m_Notification->Fd(), POLLIN, 0},
+        {m_SignalFd, POLLIN, 0}};
+    const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(deadline - Clock::now());
+    const int timeout = static_cast<int>(std::clamp(remaining.count(), 0L, 30000L));
+    poll(events, std::size(events), timeout);
+    m_Idle->FinishWaylandRead(events[1].revents & (POLLIN | POLLHUP | POLLERR));
+    if (events[0].revents & POLLIN) {
+        std::uint64_t value;
+        (void)read(m_WakeFd, &value, sizeof(value));
     }
-
-    bool isFocusedWindow = true;
-
-    if (!m_AllowedApps.empty() || !m_AllowedWindowTitles.empty()) {
-        isFocusedWindow = false;
-
-        // Check allowed apps
-        for (const auto &allowedApp : m_AllowedApps) {
-            if (Fw.app_id.find(allowedApp) != std::string::npos) {
-                isFocusedWindow = true;
-                spdlog::trace("Window matches allowed app: {}", allowedApp);
-                break;
-            }
-        }
-
-        // Check allowed titles
-        if (!isFocusedWindow && !m_AllowedWindowTitles.empty()) {
-            for (const auto &allowedTitle : m_AllowedWindowTitles) {
-                if (Fw.title.find(allowedTitle) != std::string::npos) {
-                    isFocusedWindow = true;
-                    spdlog::trace("Window matches allowed title: {}", allowedTitle);
-                    break;
-                }
-            }
-        }
-    }
-
-    if (!isFocusedWindow) {
-        if (AmIDoingDailyActivities(Fw)) {
-            spdlog::debug("FOCUSED: DAILY ACTIVITY");
-            Fw.category = m_CurrentDailyTaskCategory;
-            m_CurrentLiveTaskCategory = Fw.category;
-            spdlog::debug("Daily activity category set: '{}'", Fw.category);
-            return FOCUSED;
-        }
-    }
-
-    const std::string taskCategory =
-        m_CurrentTaskCategory.empty() ? "Uncategorized" : m_CurrentTaskCategory;
-    m_CurrentDailyTaskCategory.clear();
-    Fw.category = taskCategory;
-    m_CurrentLiveTaskCategory = Fw.category;
-
-    return isFocusedWindow ? FOCUSED : UNFOCUSED;
+    if (events[4].revents & POLLIN) m_Shutdown = true;
 }
 
-// ─────────────────────────────────────
-bool Concentrate::AmIDoingDailyActivities(FocusedWindow &Fw) {
-    std::vector<DailyActivity> snapshot;
-    {
-        std::lock_guard<std::mutex> lock(m_GlobalMutex);
-        snapshot = m_DailyActivities;
+bool Concentrate::SetMonitoring(MonitoringMode mode, bool explicitPrivacy, bool automatic) {
+    std::lock_guard lock(m_ControlMutex);
+    const auto previous = m_Mode.load();
+    if (previous == MonitoringMode::PrivacyPause && !explicitPrivacy) return false;
+    if (automatic && previous != MonitoringMode::Off) return false;
+    if (previous == mode) return true;
+    m_SQLite->SetBehaviorValue("monitoring_mode", ModeName(mode));
+    m_Mode.store(mode);
+    if (mode == MonitoringMode::Off) m_DisabledSince = Clock::now();
+    ++m_MonitoringGeneration;
+    if (mode != MonitoringMode::On) {
+        std::lock_guard inputs(m_GlobalMutex);
+        m_BrowserHint = {};
+        m_EditorHint = {};
+        m_Fw = {};
+        m_LocalJob.reset();
+        m_LocalResult = {};
     }
-
-    if (snapshot.empty()) {
-        return false;
-    }
-
-    for (const auto &activity : snapshot) {
-        bool matches = false;
-        for (const auto &appId : activity.appIds) {
-            if (!appId.empty() && Fw.app_id.find(appId) != std::string::npos) {
-                matches = true;
-                break;
-            }
-        }
-
-        if (!matches) {
-            for (const auto &title : activity.appTitles) {
-                if (!title.empty() && Fw.title.find(title) != std::string::npos) {
-                    matches = true;
-                    break;
-                }
-            }
-        }
-
-        if (matches) {
-            if (!activity.name.empty()) {
-                m_CurrentDailyTaskCategory = activity.name;
-                spdlog::debug("Matched daily activity category: '{}'", m_CurrentDailyTaskCategory);
-            }
-            return true;
-        }
-    }
-
-    return false;
-}
-
-// ─────────────────────────────────────
-void Concentrate::RefreshDailyActivities() {
-    nlohmann::json tasks;
-    try {
-        tasks = m_SQLite->FetchRecurringTasks();
-    } catch (const std::exception &e) {
-        spdlog::warn("Failed to load daily activities: {}", e.what());
-        return;
-    }
-
-    std::vector<DailyActivity> updated;
-    if (tasks.is_array()) {
-        for (const auto &t : tasks) {
-            DailyActivity activity;
-            activity.name = t.value("name", "");
-
-            if (t.contains("app_ids") && t["app_ids"].is_array()) {
-                for (const auto &id : t["app_ids"]) {
-                    if (id.is_string()) {
-                        activity.appIds.push_back(id.get<std::string>());
-                    }
-                }
-            }
-
-            if (t.contains("app_titles") && t["app_titles"].is_array()) {
-                for (const auto &title : t["app_titles"]) {
-                    if (title.is_string()) {
-                        activity.appTitles.push_back(title.get<std::string>());
-                    }
-                }
-            }
-
-            if (!activity.name.empty()) {
-                updated.push_back(std::move(activity));
-            }
-        }
-    }
-
-    {
-        std::lock_guard<std::mutex> lock(m_GlobalMutex);
-        m_DailyActivities = std::move(updated);
-    }
-}
-
-// ─────────────────────────────────────
-void Concentrate::UpdateAllowedApps() {
-    // Update the current task from page id
-    std::string id = m_Secrets->LoadSecret("current_task_id");
-    spdlog::info("Anytype: Updating allowed apps for task ID: {}", id);
-
-    if (id.empty()) {
-        spdlog::warn("Anytype: No current task ID set; skipping allowed apps update");
-        std::lock_guard<std::mutex> lock(m_GlobalMutex);
-        m_TaskTitle.clear();
-        m_AllowedApps.clear();
-        m_AllowedWindowTitles.clear();
-        return;
-    }
-
-    nlohmann::json currentTaskPage = m_Anytype->GetPage(id);
-    std::vector<std::string> allowedApps;
-    std::vector<std::string> allowedWindowTitles;
-
-    if (!currentTaskPage.contains("object") || !currentTaskPage["object"].is_object()) {
-        spdlog::warn("Anytype: Task page is missing object data; skipping allowed apps update");
-        std::lock_guard<std::mutex> lock(m_GlobalMutex);
-        m_TaskTitle.clear();
-        m_AllowedApps.clear();
-        m_AllowedWindowTitles.clear();
-        return;
-    }
-
-    if (currentTaskPage["object"].contains("properties") &&
-        currentTaskPage["object"]["properties"].is_array()) {
-        const auto &props = currentTaskPage["object"]["properties"];
-        for (const auto &prop : props) {
-            if (!prop.contains("key") || !prop["key"].is_string()) {
-                continue;
-            }
-
-            std::string key = prop["key"].get<std::string>();
-            if (key == "apps_allowed" && prop.contains("multi_select") &&
-                prop["multi_select"].is_array()) {
-                for (const auto &tag : prop["multi_select"]) {
-                    if (tag.contains("name") && tag["name"].is_string()) {
-                        allowedApps.push_back(tag["name"].get<std::string>());
-                    }
-                }
-            }
-
-            if (key == "app_title" && prop.contains("multi_select") &&
-                prop["multi_select"].is_array()) {
-                for (const auto &tag : prop["multi_select"]) {
-                    if (tag.contains("name") && tag["name"].is_string()) {
-                        allowedWindowTitles.push_back(tag["name"].get<std::string>());
-                    }
-                }
-            }
-
-            if (key == "category") {
-                if (prop.contains("select") && prop["select"].is_object() &&
-                    prop["select"].contains("name") && prop["select"]["name"].is_string()) {
-                    m_CurrentTaskCategory = prop["select"]["name"].get<std::string>();
-                    spdlog::info("Current category is {}", m_CurrentTaskCategory);
-                }
-            }
-        }
-    }
-
-    {
-        std::lock_guard<std::mutex> lock(m_GlobalMutex);
-        if (currentTaskPage["object"].contains("name") &&
-            currentTaskPage["object"]["name"].is_string()) {
-            m_TaskTitle = currentTaskPage["object"]["name"].get<std::string>();
-        } else {
-            m_TaskTitle.clear();
-        }
-        m_AllowedApps = allowedApps;
-        m_AllowedWindowTitles = allowedWindowTitles;
-
-        spdlog::info("Anytype: Task '{}' allows {} apps and {} window titles", m_TaskTitle,
-                     m_AllowedApps.size(), m_AllowedWindowTitles.size());
-    }
-}
-
-// ─────────────────────────────────────
-bool Concentrate::InitServer() {
-    m_Server.set_keep_alive_max_count(1);
-    m_Server.set_keep_alive_timeout(1);         // segundos
-    m_Server.set_payload_max_length(64 * 1024); // 64 KB
-
-    m_Server.set_read_timeout(5, 0);
-    m_Server.set_write_timeout(5, 0);
-    m_Server.set_idle_interval(1, 0);
-
-    // Cross-Origin Isolation (COOP/COEP)
-    // Enables features like SharedArrayBuffer for the Web UI.
-    m_Server.set_default_headers({
-        {"Cross-Origin-Opener-Policy", "same-origin"},
-        {"Cross-Origin-Embedder-Policy", "require-corp"},
-    });
-
-    // static files
-    {
-        // index.html
-        m_Server.Get("/", [this](const httplib::Request &, httplib::Response &res) {
-            std::ifstream file(m_Root / "index.html", std::ios::binary);
-            if (!file) {
-                res.status = 404;
-                res.set_content("index.html not found", "text/plain");
-                return;
-            }
-            std::string body((std::istreambuf_iterator<char>(file)),
-                             std::istreambuf_iterator<char>());
-            res.set_content(body, "text/html");
-        });
-
-        // favicon.svg
-        m_Server.Get("/favicon.svg", [this](const httplib::Request &, httplib::Response &res) {
-            std::ifstream file(m_Root / "favicon.svg", std::ios::binary);
-            if (!file) {
-                res.status = 404;
-                res.set_content("favicon.svg not found", "text/plain");
-                return;
-            }
-
-            std::string body((std::istreambuf_iterator<char>(file)),
-                             std::istreambuf_iterator<char>());
-            res.set_content(body, "image/svg+xml");
-        });
-
-        // style.css
-        m_Server.Get("/style.css", [this](const httplib::Request &, httplib::Response &res) {
-            std::ifstream file(m_Root / "style.css", std::ios::binary);
-            if (!file) {
-                res.status = 404;
-                res.set_content("style.css not found", "text/plain");
-                return;
-            }
-            std::string body((std::istreambuf_iterator<char>(file)),
-                             std::istreambuf_iterator<char>());
-            res.set_content(body, "text/css"); // Correct content type
-        });
-
-        // app.js
-        m_Server.Get("/app.js", [this](const httplib::Request &, httplib::Response &res) {
-            std::ifstream file(m_Root / "app.js", std::ios::binary);
-            if (!file) {
-                res.status = 404;
-                res.set_content("index.html not found", "text/plain");
-                return;
-            }
-            std::string body((std::istreambuf_iterator<char>(file)),
-                             std::istreambuf_iterator<char>());
-            res.set_content(body, "application/javascript");
-        });
-
-        // main.js
-        m_Server.Get("/main.js", [this](const httplib::Request &, httplib::Response &res) {
-            std::ifstream file(m_Root / "main.js", std::ios::binary);
-            if (!file) {
-                res.status = 404;
-                res.set_content("main.js not found", "text/plain");
-                return;
-            }
-            std::string body((std::istreambuf_iterator<char>(file)),
-                             std::istreambuf_iterator<char>());
-            res.set_content(body, "application/javascript");
-        });
-
-        // ES module directories
-        m_Server.Get(R"(/(core|modules|views|utils|api)/.*\.js)",
-                     [this](const httplib::Request &req, httplib::Response &res) {
-                         const std::string path = req.path;
-                         if (path.find("..") != std::string::npos ||
-                             path.find('\\') != std::string::npos) {
-                             res.status = 400;
-                             res.set_content("invalid path", "text/plain");
-                             return;
-                         }
-
-                         std::string rel = path;
-                         if (!rel.empty() && rel.front() == '/') {
-                             rel.erase(rel.begin());
-                         }
-
-                         const std::filesystem::path fsPath = m_Root / rel;
-                         std::ifstream file(fsPath, std::ios::binary);
-                         if (!file) {
-                             res.status = 404;
-                             res.set_content("file not found", "text/plain");
-                             return;
-                         }
-
-                         std::string body((std::istreambuf_iterator<char>(file)),
-                                          std::istreambuf_iterator<char>());
-
-                         const auto ext = fsPath.extension().string();
-                         if (ext == ".js") {
-                             res.set_content(body, "application/javascript");
-                         } else if (ext == ".css") {
-                             res.set_content(body, "text/css");
-                         } else if (ext == ".svg") {
-                             res.set_content(body, "image/svg+xml");
-                         } else if (ext == ".html") {
-                             res.set_content(body, "text/html");
-                         } else {
-                             res.set_content(body, "application/octet-stream");
-                         }
-                     });
-    }
-
-    // Anytype API
-    {
-        m_Server.Post("/api/v1/anytype/auth/challenges",
-                      [this](const httplib::Request &, httplib::Response &res) {
-                          try {
-                              std::string challenge_id = m_Anytype->LoginChallengeId();
-                              nlohmann::json resp = {{"challenge_id", challenge_id}};
-                              res.status = 200;
-                              res.set_content(resp.dump(), "application/json");
-                          } catch (const std::exception &e) {
-                              res.status = 502;
-                              res.set_content(std::string(R"({"error":")") + e.what() + R"("})",
-                                              "application/json");
-                          }
-                      });
-
-        m_Server.Post("/api/v1/anytype/auth/api_keys", [this](const httplib::Request &req,
-                                                              httplib::Response &res) {
-            try {
-                auto j = nlohmann::json::parse(req.body);
-                const std::string challenge_id = j.at("challenge_id").get<std::string>();
-                const std::string code = j.at("code").get<std::string>();
-                std::string api_key = m_Anytype->CreateApiKey(challenge_id, code);
-                nlohmann::json resp = {{"api_key", api_key}};
-                res.status = 200;
-                res.set_content(resp.dump(), "application/json");
-            } catch (const std::exception &e) {
-                res.status = 400;
-                res.set_content(std::string(R"({"error":")") + e.what() + R"("})",
-                                "application/json");
-            }
-        });
-
-        m_Server.Get("/api/v1/anytype/spaces",
-                     [this](const httplib::Request &, httplib::Response &res) {
-                         try {
-                             auto spaces_json = m_Anytype->GetSpaces();
-                             res.status = 200;
-                             res.set_content(spaces_json.dump(), "application/json");
-                         } catch (const std::exception &e) {
-                             res.status = 502;
-                             res.set_content(std::string(R"({"error":")") + e.what() + R"("})",
-                                             "application/json");
-                         }
-                     });
-
-        m_Server.Get("/api/v1/anytype/tasks_categories",
-                     [this](const httplib::Request &, httplib::Response &res) {
-                         try {
-                             auto spaces_json = m_Anytype->GetCategoriesOfTasks();
-                             res.status = 200;
-                             res.set_content(spaces_json.dump(), "application/json");
-                         } catch (const std::exception &e) {
-                             res.status = 502;
-                             res.set_content(std::string(R"({"error":")") + e.what() + R"("})",
-                                             "application/json");
-                         }
-                     });
-
-        m_Server.Post(
-            "/api/v1/anytype/space", [this](const httplib::Request &req, httplib::Response &res) {
-                auto j = nlohmann::json::parse(req.body);
-                const std::string space_id = j.at("space_id").get<std::string>();
-                if (space_id.empty()) {
-                    res.status = 400;
-                    res.set_content(R"({"error":"space_id cannot be empty"})", "application/json");
-                    return;
-                }
-                m_Anytype->SetDefaultSpace(space_id);
-                res.status = 200;
-                res.set_content(R"({"status":"ok"})", "application/json");
-            });
-
-        m_Server.Get(
-            "/api/v1/anytype/tasks", [this](const httplib::Request &, httplib::Response &res) {
-                try {
-                    nlohmann::json tasks;
-                    {
-                        std::lock_guard<std::mutex> lock(m_GlobalMutex);
-                        tasks = m_Anytype->GetTasks();
-                    }
-                    res.status = 200;
-                    res.set_content(tasks.dump(), "application/json");
-                } catch (const std::exception &e) {
-                    res.status = 502;
-                    res.set_content(std::string(R"({"error":")") + e.what() + R"("})",
-                                    "application/json");
-                } catch (...) {
-                    res.status = 500;
-                    res.set_content(R"({"error":"unknown server error"})", "application/json");
-                }
-            });
-    }
-
-    // Version
-    {
-        m_Server.Get("/api/v1/version", [](const httplib::Request &, httplib::Response &res) {
-            nlohmann::json j = {{"version", CONCENTRATE_VERSION}};
-            res.status = 200;
-            res.set_content(j.dump(), "application/json");
-        });
-    }
-
-    // Current State
-    {
-        m_Server.Get("/api/v1/current", [this](const httplib::Request &, httplib::Response &res) {
-            FocusedWindow current;
-            {
-                std::lock_guard<std::mutex> lock(m_GlobalMutex);
-                current = m_Fw;
-            }
-
-            nlohmann::json j;
-            if (current.valid) {
-                j["window_id"] = current.window_id;
-                j["title"] = current.title;
-                j["app_id"] = current.app_id;
-                j["category"] = current.category;
-            }
-
-            res.status = 200;
-            res.set_content(j.dump(), "application/json");
-        });
-    }
-
-    // DataBase
-    {
-        m_Server.Get("/api/v1/history", [&](const httplib::Request &, httplib::Response &res) {
-            nlohmann::json history = m_SQLite->FetchHistory();
-            res.status = 200;
-            res.set_content(history.dump(), "application/json");
-        });
-
-        // m_Server.Get("/api/v1/categories", [&](const httplib::Request &, httplib::Response &res)
-        // {
-        //     nlohmann::json categories = m_SQLite->FetchCategories();
-        //     res.status = 200;
-        //     res.set_content({}, "application/json");
-        // });
-
-        m_Server.Get("/api/v1/events", [&](const httplib::Request &, httplib::Response &res) {
-            nlohmann::json events = m_SQLite->FetchEvents();
-            res.status = 200;
-            res.set_content(events.dump(), "application/json");
-        });
-    }
-
-    // Update Server
-    {
-        m_Server.Post(
-            "/api/v1/task/set_current", [&](const httplib::Request &req, httplib::Response &res) {
-                try {
-                    auto json_body = nlohmann::json::parse(req.body);
-                    if (!json_body.contains("id") || !json_body["id"].is_string()) {
-                        spdlog::warn("[SERVER] Invalid request body, 'id' missing or not a string");
-                        res.status = 400;
-                        res.set_content("Invalid JSON: 'id' missing or not a string", "text/plain");
-                        return;
-                    }
-                    std::string id = json_body["id"].get<std::string>();
-
-                    // Avoid expensive Anytype calls when clients re-send the same task id.
-                    // This also prevents log spam if the UI posts repeatedly.
-                    const std::string prev = m_Secrets->LoadSecret("current_task_id");
-                    if (prev == id) {
-                        res.status = 200;
-                        res.set_content("Task unchanged", "text/plain");
-                        return;
-                    }
-
-                    m_Secrets->SaveSecret("current_task_id", id);
-                    UpdateAllowedApps();
-                    const bool wasDirty = m_FocusDirty.exchange(true, std::memory_order_relaxed);
-                    if (!wasDirty) {
-                        WakeScheduler();
-                    }
-                    res.status = 200;
-                    res.set_content("Task updated successfully", "text/plain");
-
-                } catch (const nlohmann::json::parse_error &e) {
-                    res.status = 400;
-                    res.set_content("Invalid JSON format", "text/plain");
-                } catch (const std::exception &e) {
-                    res.status = 500;
-                    res.set_content("Internal server error", "text/plain");
-                }
-            });
-    }
-
-    // Update focus
-    {
-        m_Server.Post("/api/v1/focus/rules", [&](const httplib::Request &req,
-                                                 httplib::Response &res) {
-            auto json_body = nlohmann::json::parse(req.body);
-            std::vector<std::string> allowed_app_ids;
-            std::vector<std::string> allowed_titles;
-            std::string task_title;
-            if (json_body.contains("allowed_app_ids") && json_body["allowed_app_ids"].is_array()) {
-                for (const auto &app_id : json_body["allowed_app_ids"]) {
-                    if (app_id.is_string()) {
-                        allowed_app_ids.push_back(app_id.get<std::string>());
-                    }
-                }
-            }
-            if (json_body.contains("allowed_titles") && json_body["allowed_titles"].is_array()) {
-                for (const auto &title : json_body["allowed_titles"]) {
-                    if (title.is_string()) {
-                        allowed_titles.push_back(title.get<std::string>());
-                    }
-                }
-            }
-
-            if (json_body.contains("task_title") && json_body["task_title"].is_string()) {
-                task_title = json_body["task_title"].get<std::string>();
-            }
-
-            {
-                std::lock_guard<std::mutex> lock(m_GlobalMutex);
-                m_AllowedApps = allowed_app_ids;
-                m_AllowedWindowTitles = allowed_titles;
-                m_TaskTitle = task_title;
-            }
-
-            const bool wasDirty = m_FocusDirty.exchange(true, std::memory_order_relaxed);
-            if (!wasDirty) {
-                WakeScheduler();
-            }
-            res.status = 200;
-            res.set_content(R"({"status":"ok"})", "application/json");
-        });
-
-        m_Server.Get("/api/v1/focus/today", [&](const httplib::Request &req,
-                                                httplib::Response &res) {
-            try {
-                int days = 1;
-                if (req.has_param("days")) {
-                    const auto &raw = req.get_param_value("days");
-                    if (!raw.empty()) {
-                        days = std::stoi(raw);
-                        if (days < 1) {
-                            days = 1;
-                        }
-                    }
-                }
-
-                // Cache results briefly to avoid expensive DB scans when the UI polls frequently.
-                const auto now = std::chrono::steady_clock::now();
-                {
-                    std::lock_guard<std::mutex> lock(m_ApiCacheMutex);
-                    auto it = m_FocusSummaryCache.find(days);
-                    if (it != m_FocusSummaryCache.end()) {
-                        const auto age = now - it->second.first;
-                        if (age < std::chrono::seconds(60)) {
-                            res.status = 200;
-                            res.set_content(it->second.second.dump(), "application/json");
-                            return;
-                        }
-                    }
-                }
-
-                nlohmann::json summary = m_SQLite->GetFocusSummary(days);
-                nlohmann::json result = {{"focused_seconds", summary.value("focused", 0.0)},
-                                         {"unfocused_seconds", summary.value("unfocused", 0.0)}};
-
-                {
-                    std::lock_guard<std::mutex> lock(m_ApiCacheMutex);
-                    m_FocusSummaryCache[days] = {now, result};
-                }
-
-                res.status = 200;
-                res.set_content(result.dump(), "application/json");
-            } catch (const std::exception &e) {
-                res.status = 500;
-                res.set_content(std::string(R"({"error":")") + e.what() + R"("})",
-                                "application/json");
-            }
-        });
-    }
-
-    // Recurring
-    {
-        m_Server.Post("/api/v1/task/recurring_tasks", [&](const httplib::Request &req,
-                                                          httplib::Response &res) {
-            try {
-                if (req.body.empty()) {
-                    res.status = 400;
-                    res.set_content(R"({"error":"empty request body"})", "application/json");
-                    return;
-                }
-
-                auto body = nlohmann::json::parse(req.body);
-
-                std::string name = body.value("name", "");
-                std::vector<std::string> appIds = body.value("appIds", std::vector<std::string>{});
-                std::vector<std::string> appTitles =
-                    body.value("appTitles", std::vector<std::string>{});
-                std::string icon = body.value("icon", "");
-                std::string color = body.value("color", "");
-
-                if (appIds.size() == 0 && appTitles.size() == 0) {
-                    res.status = 400;
-                    res.set_content(R"({"error":"appIds and appTitles size is 0"})",
-                                    "application/json");
-                    return;
-                }
-
-                if (name.empty()) {
-                    res.status = 400;
-                    res.set_content(R"({"error":"name is required"})", "application/json");
-                    return;
-                }
-
-                // Try to fetch existing task
-                auto tasks = m_SQLite->FetchRecurringTasks();
-                auto it = std::find_if(tasks.begin(), tasks.end(), [&](const nlohmann::json &t) {
-                    return t.value("name", "") == name;
-                });
-
-                if (it != tasks.end()) {
-                    m_SQLite->UpdateRecurringTask(name, appIds, appTitles, icon, color);
-                } else {
-                    // Add new
-                    m_SQLite->AddRecurringTask(name, appIds, appTitles, icon, color);
-                }
-
-                RefreshDailyActivities();
-
-                res.status = 200;
-                res.set_content(R"({"success":true})", "application/json");
-
-            } catch (const nlohmann::json::parse_error &e) {
-                res.status = 400;
-                res.set_content(std::string(R"({"error":"invalid JSON: ")") + e.what() + R"("})",
-                                "application/json");
-            } catch (const std::exception &e) {
-                res.status = 500;
-                res.set_content(std::string(R"({"error":")") + e.what() + R"("})",
-                                "application/json");
-            }
-        });
-
-        m_Server.Get(
-            "/api/v1/task/recurring_tasks", [&](const httplib::Request &, httplib::Response &res) {
-                try {
-                    const auto now = std::chrono::steady_clock::now();
-                    {
-                        std::lock_guard<std::mutex> lock(m_ApiCacheMutex);
-                        if (!m_RecurringTasksCache.is_null() &&
-                            (now - m_RecurringTasksCacheAt) < std::chrono::seconds(60)) {
-                            res.status = 200;
-                            res.set_content(m_RecurringTasksCache.dump(), "application/json");
-                            return;
-                        }
-                    }
-
-                    nlohmann::json tasks = m_SQLite->FetchRecurringTasks();
-                    {
-                        std::lock_guard<std::mutex> lock(m_ApiCacheMutex);
-                        m_RecurringTasksCache = tasks;
-                        m_RecurringTasksCacheAt = now;
-                    }
-
-                    res.status = 200;
-                    res.set_content(tasks.dump(), "application/json");
-
-                } catch (const std::exception &e) {
-                    res.status = 500;
-                    res.set_content(std::string(R"({"error":")") + e.what() + R"("})",
-                                    "application/json");
-                }
-            });
-
-        m_Server.Delete("/api/v1/task/recurring_tasks",
-                        [&](const httplib::Request &req, httplib::Response &res) {
-                            try {
-                                auto nameIt = req.params.find("name");
-                                if (nameIt == req.params.end() || nameIt->second.empty()) {
-                                    res.status = 400;
-                                    res.set_content(R"({"error":"name parameter is required"})",
-                                                    "application/json");
-                                    return;
-                                }
-
-                                std::string name = nameIt->second;
-
-                                // Remove from DB
-                                m_SQLite->ExcludeRecurringTask(name);
-
-                                RefreshDailyActivities();
-
-                                res.status = 200;
-                                res.set_content(R"({"success":true})", "application/json");
-
-                            } catch (const std::exception &e) {
-                                res.status = 500;
-                                res.set_content(std::string(R"({"error":")") + e.what() + R"("})",
-                                                "application/json");
-                            }
-                        });
-    }
-
-    // Monitoring
-    {
-        m_Server.Get("/api/v1/monitoring",
-                     [this](const httplib::Request &, httplib::Response &res) {
-                         nlohmann::json j = {{"enabled", m_MonitoringEnabled.load()}};
-                         res.status = 200;
-                         res.set_content(j.dump(), "application/json");
-                     });
-
-        m_Server.Post(
-            "/api/v1/monitoring", [this](const httplib::Request &req, httplib::Response &res) {
-                try {
-                    auto j = nlohmann::json::parse(req.body);
-                    bool enabled = j.at("enabled").get<bool>();
-                    m_MonitoringEnabled.store(enabled);
-                    const bool wasPending =
-                        m_MonitoringTogglePending.exchange(true, std::memory_order_relaxed);
-                    if (!wasPending) {
-                        WakeScheduler();
-                    }
-                    if (m_MonitoringEnabled.load()) {
-                        m_Notification->SendNotification("dialog-ok", "Monitoring Enable",
-                                                         "Monitoring your apps use");
-                    } else {
-                        m_Notification->SendNotification("dialog-warning", "Monitoring Disable",
-                                                         "Not monitoring your apps use");
-                    }
-                    m_Secrets->SaveSecret("monitoring_enabled", enabled ? "true" : "false");
-                    res.status = 200;
-                    res.set_content(R"({"status":"ok"})", "application/json");
-                } catch (const std::exception &e) {
-                    res.status = 400;
-                    res.set_content(std::string(R"({"error":")") + e.what() + R"("})",
-                                    "application/json");
-                }
-            });
-
-        m_Server.Get(
-            "/api/v1/monitoring/summary", [this](const httplib::Request &, httplib::Response &res) {
-                try {
-                    if (!m_SQLite) {
-                        res.status = 503;
-                        res.set_content(R"({"error":"database not ready"})", "application/json");
-                        return;
-                    }
-                    nlohmann::json j = m_SQLite->GetTodayMonitoringTimeSummary();
-                    res.status = 200;
-                    res.set_content(j.dump(), "application/json");
-                } catch (const std::exception &e) {
-                    res.status = 500;
-                    res.set_content(std::string(R"({"error":")") + e.what() + R"("})",
-                                    "application/json");
-                }
-            });
-
-        m_Server.Get(
-            "/api/v1/hydration/summary", [this](const httplib::Request &, httplib::Response &res) {
-                try {
-                    if (!m_SQLite) {
-                        res.status = 503;
-                        res.set_content(R"({"error":"database not ready"})", "application/json");
-                        return;
-                    }
-                    nlohmann::json j = m_SQLite->GetHydrationSummaryLast24h();
-                    res.status = 200;
-                    res.set_content(j.dump(), "application/json");
-                } catch (const std::exception &e) {
-                    res.status = 500;
-                    res.set_content(std::string(R"({"error":")") + e.what() + R"("})",
-                                    "application/json");
-                }
-            });
-    }
-
-    // Settings
-    {
-        m_Server.Get("/api/v1/settings", [this](const httplib::Request &, httplib::Response &res) {
-            spdlog::info("[SERVER] Get Settings");
-            std::string current_task_id = m_Secrets->LoadSecret("current_task_id");
-            nlohmann::json j = {{"monitoring_enabled", m_MonitoringEnabled.load()},
-                                {"current_task_id", current_task_id}};
-            res.status = 200;
-            res.set_content(j.dump(), "application/json");
-        });
-    }
-
-    // Pomodoro
-    {
-        m_Server.Get(
-            "/api/v1/pomodoro/state", [this](const httplib::Request &, httplib::Response &res) {
-                try {
-                    if (!m_SQLite) {
-                        res.status = 503;
-                        res.set_content(R"({"error":"database not ready"})", "application/json");
-                        return;
-                    }
-                    nlohmann::json state = m_SQLite->GetPomodoroState();
-                    res.status = 200;
-                    res.set_content(state.dump(), "application/json");
-                } catch (const std::exception &e) {
-                    res.status = 500;
-                    res.set_content(std::string(R"({"error":")") + e.what() + R"("})",
-                                    "application/json");
-                }
-            });
-
-        m_Server.Post("/api/v1/pomodoro/state", [this](const httplib::Request &req,
-                                                       httplib::Response &res) {
-            try {
-                if (!m_SQLite) {
-                    res.status = 503;
-                    res.set_content(R"({"error":"database not ready"})", "application/json");
-                    return;
-                }
-                if (req.body.empty()) {
-                    res.status = 400;
-                    res.set_content(R"({"error":"empty request body"})", "application/json");
-                    return;
-                }
-                auto body = nlohmann::json::parse(req.body);
-                std::string error;
-                if (!m_SQLite->SavePomodoroState(body, error)) {
-                    res.status = 400;
-                    res.set_content(
-                        nlohmann::json({{"error", error.empty() ? "save failed" : error}}).dump(),
-                        "application/json");
-                    return;
-                }
-                res.status = 200;
-                res.set_content(R"({"success":true})", "application/json");
-            } catch (const nlohmann::json::parse_error &e) {
-                res.status = 400;
-                res.set_content(std::string(R"({"error":"invalid JSON: ")") + e.what() + R"("})",
-                                "application/json");
-            } catch (const std::exception &e) {
-                res.status = 500;
-                res.set_content(std::string(R"({"error":")") + e.what() + R"("})",
-                                "application/json");
-            }
-        });
-
-        m_Server.Get(
-            "/api/v1/pomodoro/today", [this](const httplib::Request &, httplib::Response &res) {
-                try {
-                    if (!m_SQLite) {
-                        res.status = 503;
-                        res.set_content(R"({"error":"database not ready"})", "application/json");
-                        return;
-                    }
-                    nlohmann::json stats = m_SQLite->GetPomodoroTodayStats();
-                    // Provide a convenient minutes field for the UI
-                    const int focusSeconds = stats.value("focus_seconds", 0);
-                    stats["focus_minutes"] = static_cast<int>(std::round(focusSeconds / 60.0));
-                    res.status = 200;
-                    res.set_content(stats.dump(), "application/json");
-                } catch (const std::exception &e) {
-                    res.status = 500;
-                    res.set_content(std::string(R"({"error":")") + e.what() + R"("})",
-                                    "application/json");
-                }
-            });
-
-        // Call this when a focus block finishes (increments daily count and total focus seconds)
-        m_Server.Post("/api/v1/pomodoro/focus/complete", [this](const httplib::Request &req,
-                                                                httplib::Response &res) {
-            try {
-                if (!m_SQLite) {
-                    res.status = 503;
-                    res.set_content(R"({"error":"database not ready"})", "application/json");
-                    return;
-                }
-                if (req.body.empty()) {
-                    res.status = 400;
-                    res.set_content(R"({"error":"empty request body"})", "application/json");
-                    return;
-                }
-                auto body = nlohmann::json::parse(req.body);
-                const int focusSeconds = body.value("focus_seconds", 0);
-                std::string error;
-                if (!m_SQLite->IncrementPomodoroFocusToday(focusSeconds, error)) {
-                    res.status = 400;
-                    res.set_content(
-                        nlohmann::json({{"error", error.empty() ? "increment failed" : error}})
-                            .dump(),
-                        "application/json");
-                    return;
-                }
-                nlohmann::json stats = m_SQLite->GetPomodoroTodayStats();
-                const int focusSecondsOut = stats.value("focus_seconds", 0);
-                stats["focus_minutes"] = static_cast<int>(std::round(focusSecondsOut / 60.0));
-                res.status = 200;
-                res.set_content(stats.dump(), "application/json");
-            } catch (const nlohmann::json::parse_error &e) {
-                res.status = 400;
-                res.set_content(std::string(R"({"error":"invalid JSON: ")") + e.what() + R"("})",
-                                "application/json");
-            } catch (const std::exception &e) {
-                res.status = 500;
-                res.set_content(std::string(R"({"error":")") + e.what() + R"("})",
-                                "application/json");
-            }
-        });
-    }
-
-    // Update focus
-    {
-        m_Server.Post("/api/v1/focus/rules", [&](const httplib::Request &req,
-                                                 httplib::Response &res) {
-            auto json_body = nlohmann::json::parse(req.body);
-            std::vector<std::string> allowed_app_ids;
-            std::vector<std::string> allowed_titles;
-            std::string task_title;
-            if (json_body.contains("allowed_app_ids") && json_body["allowed_app_ids"].is_array()) {
-                for (const auto &app_id : json_body["allowed_app_ids"]) {
-                    if (app_id.is_string()) {
-                        allowed_app_ids.push_back(app_id.get<std::string>());
-                    }
-                }
-            }
-            if (json_body.contains("allowed_titles") && json_body["allowed_titles"].is_array()) {
-                for (const auto &title : json_body["allowed_titles"]) {
-                    if (title.is_string()) {
-                        allowed_titles.push_back(title.get<std::string>());
-                    }
-                }
-            }
-
-            if (json_body.contains("task_title") && json_body["task_title"].is_string()) {
-                task_title = json_body["task_title"].get<std::string>();
-            }
-
-            {
-                std::lock_guard<std::mutex> lock(m_GlobalMutex);
-                m_AllowedApps = allowed_app_ids;
-                m_AllowedWindowTitles = allowed_titles;
-                m_TaskTitle = task_title;
-            }
-
-            const bool wasDirty = m_FocusDirty.exchange(true, std::memory_order_relaxed);
-            if (!wasDirty) {
-                WakeScheduler();
-            }
-            res.status = 200;
-            res.set_content(R"({"status":"ok"})", "application/json");
-        });
-
-        m_Server.Get("/api/v1/focus/today", [&](const httplib::Request &req,
-                                                httplib::Response &res) {
-            try {
-                int days = 1;
-                if (req.has_param("days")) {
-                    const auto &raw = req.get_param_value("days");
-                    if (!raw.empty()) {
-                        days = std::stoi(raw);
-                        if (days < 1) {
-                            days = 1;
-                        }
-                    }
-                }
-
-                nlohmann::json summary = m_SQLite->GetFocusSummary(days);
-                nlohmann::json result = {{"focused_seconds", summary.value("focused", 0.0)},
-                                         {"unfocused_seconds", summary.value("unfocused", 0.0)}};
-
-                res.status = 200;
-                res.set_content(result.dump(), "application/json");
-            } catch (const std::exception &e) {
-                res.status = 500;
-                res.set_content(std::string(R"({"error":")") + e.what() + R"("})",
-                                "application/json");
-            }
-        });
-    }
-
-    // Get History
-    {
-        m_Server.Get("/api/v1/history/category-time",
-                     [&](const httplib::Request &req, httplib::Response &res) {
-                         try {
-                             int days = 30;
-                             if (req.has_param("days")) {
-                                 const auto &raw = req.get_param_value("days");
-                                 if (!raw.empty()) {
-                                     days = std::stoi(raw);
-                                     if (days < 1) {
-                                         days = 1;
-                                     }
-                                 }
-                             }
-
-                             nlohmann::json summary = m_SQLite->GetCategoryTimeSummary(days);
-                             res.status = 200;
-                             res.set_content(summary.dump(), "application/json");
-                         } catch (const std::exception &e) {
-                             res.status = 500;
-                             res.set_content(std::string(R"({"error":")") + e.what() + R"("})",
-                                             "application/json");
-                         }
-                     });
-
-        m_Server.Get("/api/v1/history/category-focus",
-                     [&](const httplib::Request &req, httplib::Response &res) {
-                         try {
-                             int days = 30;
-                             if (req.has_param("days")) {
-                                 const auto &raw = req.get_param_value("days");
-                                 if (!raw.empty()) {
-                                     days = std::stoi(raw);
-                                     if (days < 1) {
-                                         days = 1;
-                                     }
-                                 }
-                             }
-
-                             nlohmann::json summary = m_SQLite->GetCategoryFocusSplit(days);
-                             res.status = 200;
-                             res.set_content(summary.dump(), "application/json");
-                         } catch (const std::exception &e) {
-                             res.status = 500;
-                             res.set_content(std::string(R"({"error":")") + e.what() + R"("})",
-                                             "application/json");
-                         }
-                     });
-
-        m_Server.Get("/api/v1/focus/category-percentages",
-                     [&](const httplib::Request &req, httplib::Response &res) {
-                         try {
-                             int days = 1;
-                             if (req.has_param("days")) {
-                                 days = std::stoi(req.get_param_value("days"));
-                             }
-
-                             nlohmann::json summary = m_SQLite->GetFocusPercentageByCategory(days);
-
-                             res.status = 200;
-                             res.set_content(summary.dump(), "application/json");
-
-                         } catch (const std::exception &e) {
-                             res.status = 500;
-                             res.set_content(std::string(R"({"error":")") + e.what() + R"("})",
-                                             "application/json");
-                         }
-                     });
-
-        // Today Category Summary
-        m_Server.Get("/api/v1/focus/today/categories",
-                     [&](const httplib::Request &, httplib::Response &res) {
-                         try {
-                             nlohmann::json summary = m_SQLite->GetTodayFocusTimeSummary();
-                             res.status = 200;
-                             res.set_content(summary.dump(), "application/json");
-                         } catch (const std::exception &e) {
-                             res.status = 500;
-                             res.set_content(std::string(R"({"error":")") + e.what() + R"("})",
-                                             "application/json");
-                         }
-                     });
-
-        m_Server.Get("/api/v1/focus/app-usage", [&](const httplib::Request &req,
-                                                    httplib::Response &res) {
-            try {
-                int days = 1;
-
-                if (req.has_param("days")) {
-                    const auto &raw = req.get_param_value("days");
-                    if (!raw.empty()) {
-                        days = std::stoi(raw);
-                        if (days < 1) {
-                            days = 1;
-                        }
-                    }
-                }
-                nlohmann::json data = m_SQLite->FetchDailyAppUsageByAppId(days);
-                res.status = 200;
-                res.set_content(data.dump(), "application/json");
-
-            } catch (const std::exception &e) {
-                spdlog::error("app-usage endpoint failed: {}", e.what());
-                res.status = 500;
-                res.set_content(nlohmann::json({{"error", e.what()}}).dump(), "application/json");
-            }
-        });
-
-        m_Server.Get("/api/v1/daily_activities/today",
-                     [&](const httplib::Request &, httplib::Response &res) {
-                         try {
-                             nlohmann::json summary = m_SQLite->GetTodayDailyActivitiesSummary();
-                             res.status = 200;
-                             res.set_content(summary.dump(), "application/json");
-                         } catch (const std::exception &e) {
-                             res.status = 500;
-                             res.set_content(std::string(R"({"error":")") + e.what() + R"("})",
-                                             "application/json");
-                         }
-                     });
-    }
-
-    // Special End Points
-    {
-        // CORS preflight for browser-based clients (including extensions).
-        m_Server.Options("/api/v1/special_project",
-                         [](const httplib::Request &, httplib::Response &res) {
-                             res.set_header("Access-Control-Allow-Origin", "*");
-                             res.set_header("Access-Control-Allow-Methods", "POST, OPTIONS");
-                             res.set_header("Access-Control-Allow-Headers", "Content-Type");
-                             res.set_header("Access-Control-Max-Age", "86400");
-                             res.status = 204;
-                         });
-
-        m_Server.Post("/api/v1/special_project", [this](const httplib::Request &req,
-                                                        httplib::Response &res) {
-            // CORS for actual request (also set on error responses).
-            res.set_header("Access-Control-Allow-Origin", "*");
-            res.set_header("Access-Control-Allow-Methods", "POST, OPTIONS");
-            res.set_header("Access-Control-Allow-Headers", "Content-Type");
-
-            try {
-                auto j = nlohmann::json::parse(req.body);
-
-                // Extract project name
-                if (!j.contains("title") || !j["title"].is_string() || !j.contains("focus") ||
-                    !j["focus"].is_boolean() || !j.contains("app_id") || !j["app_id"].is_string()
-
-                ) {
-                    res.status = 400; // Bad request
-                    res.set_content(R"({"error":"Missing or invalid title, status,  app_id"})",
-                                    "application/json");
-                    return;
-                }
-
-                std::string appId = j["app_id"];
-                std::string projectName = j["title"];
-                bool focus = j["focus"];
-
-                if (focus) {
-                    m_SpecialProjectFocused = true;
-                } else {
-                    m_SpecialProjectFocused = false;
-                }
-                m_SpecialProjectTitle = projectName;
-                m_SpecialAppId = appId;
-                const bool wasDirty = m_FocusDirty.exchange(true, std::memory_order_relaxed);
-                if (!wasDirty) {
-                    WakeScheduler();
-                }
-                nlohmann::json response = {{"status", "ok"}, {"project_name", projectName}};
-                res.status = 200;
-                res.set_content(response.dump(), "application/json");
-
-            } catch (const std::exception &e) {
-                res.status = 400;
-                res.set_content(R"({"error":"Invalid JSON"})", "application/json");
-            }
-        });
-    }
-
-    // clang-format on
-    const std::string host = "127.0.0.1";
-    int port = static_cast<int>(m_Port);
-    m_Thread = std::thread([this, host, port] { m_Server.listen(host, port); });
+    InputChanged();
     return true;
 }
 
-// ─────────────────────────────────────
-std::filesystem::path Concentrate::GetBinaryPath() {
-    char buf[PATH_MAX];
-    ssize_t len = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
-    if (len == -1) {
-        exit(1);
-    }
-    buf[len] = '\0';
+void Concentrate::RunMainLoop() {
+    auto lastTick = Clock::now();
+    m_EpochOffset = WallTime() - std::chrono::duration<double>(lastTick.time_since_epoch()).count();
+    auto nextQuery = lastTick;
+    auto nextBehavior = lastTick;
+    std::uint64_t seenInput = 0, seenMonitoring = m_MonitoringGeneration.load();
+    ActivityStatus previousStatus = ActivityStatus::IpcUnavailable;
+    PomodoroPhase previousPomodoro = PomodoroPhase::None;
+    BehaviorState previousState = BehaviorState::UNKNOWN;
+    ActivityContext activity;
+    FocusedWindow measured;
+    int idleTimeout = m_Adaptive->Config().idleSeconds;
 
-    std::filesystem::path binDir(buf);
-    binDir = binDir.parent_path();
-
-    if (binDir.filename() == "bin") {
-        binDir = binDir.parent_path() / "share" / "concentrate";
-    }
-
-    // Fallbacks if assets are not in the computed path
-    const std::vector<std::filesystem::path> candidates = {binDir, "/usr/local/share/concentrate",
-                                                           "/usr/share/concentrate"};
-
-    for (const auto &p : candidates) {
-        if (std::filesystem::exists(p / "index.html")) {
-            return p;
+    while (!m_Shutdown) {
+        m_Idle->Dispatch();
+        m_Notification->Poll();
+        if (m_Tray->TakeExitRequested()) break;
+        if (m_Tray->TakeOpenUiRequested()) {
+            std::system(("xdg-open http://127.0.0.1:" + std::to_string(m_Port) + "/ &").c_str());
         }
+        auto now = Clock::now();
+        auto mode = m_Mode.load();
+        if (m_BehaviorConfigChanged.exchange(false)) {
+            std::lock_guard lock(m_BehaviorMutex);
+            const auto seconds = m_Adaptive->Config().idleSeconds;
+            if (seconds != idleTimeout) {
+                idleTimeout = seconds;
+                m_Idle->SetTimeout(seconds);
+            }
+        }
+        auto autoResume = Time::max();
+        if (mode == MonitoringMode::Off) {
+            int minutes;
+            {
+                std::lock_guard lock(m_BehaviorMutex);
+                minutes = m_Adaptive->Config().autoResumeMinutes;
+            }
+            if (minutes > 0) {
+                {
+                    std::lock_guard lock(m_ControlMutex);
+                    autoResume = m_DisabledSince + std::chrono::minutes(minutes);
+                }
+                if (now >= autoResume && SetMonitoring(MonitoringMode::On, false, true)) {
+                    mode = MonitoringMode::On;
+                    m_Notification->SendNotification("concentrate", "Concentrate",
+                                                     "Monitoring resumed after the configured pause.");
+                }
+            }
+        }
+
+        const auto monitoring = m_MonitoringGeneration.load();
+        const bool modeChanged = seenMonitoring != monitoring;
+        const bool sessionGap = m_Idle->TakeBoundary();
+        const bool ipcGap = m_IpcBoundary.exchange(false);
+        const auto realTime = WallTime();
+        const bool clockGap = std::abs(ToUnixTime(now) - realTime) > 2;
+        const bool boundary = modeChanged || sessionGap || ipcGap || clockGap;
+        if (boundary) {
+            const auto end = clockGap || ipcGap ? lastTick : now;
+            CloseFocusInterval(end);
+            UpdateMonitoringInterval(end, std::nullopt);
+            {
+                std::lock_guard lock(m_BehaviorMutex);
+                m_Adaptive->Boundary(ToUnixTime(end));
+            }
+            m_EpochOffset = realTime - std::chrono::duration<double>(now.time_since_epoch()).count();
+            m_RawWindow = {};
+            nextQuery = now;
+            seenMonitoring = monitoring;
+        }
+
+        std::shared_ptr<const PlannedTask> planned, manual;
+        std::shared_ptr<const std::vector<RecurringActivity>> recurring;
+        ActivityHint browser, editor;
+        PomodoroPhase pomodoro;
+        Time pomodoroEnds;
+        const auto input = m_InputRevision.load();
+        {
+            std::lock_guard lock(m_GlobalMutex);
+            if (sessionGap || clockGap) {
+                m_BrowserHint = {};
+                m_EditorHint = {};
+            }
+            planned = m_Task;
+            manual = m_ManualTask;
+            recurring = m_DailyActivities;
+            browser = m_BrowserHint;
+            editor = m_EditorHint;
+            pomodoro = m_Pomodoro;
+            pomodoroEnds = m_PomodoroEnds;
+        }
+        if (now >= pomodoroEnds) pomodoro = PomodoroPhase::None;
+        const bool eventDriven = m_Window->IsEventStreamRunning();
+        const bool canRead = mode == MonitoringMode::On && !m_Idle->Locked() &&
+                             !m_Idle->Suspended() && pomodoro != PomodoroPhase::Break;
+        bool changed = boundary || input != seenInput;
+        if (canRead) {
+            if (m_FocusDirty.exchange(false) || now >= nextQuery) {
+                auto window = m_Window->GetFocusedWindow();
+                const bool windowChanged = window != m_RawWindow;
+                const bool pendingHint = (browser.focused && browser.windowApp.empty()) ||
+                                         (editor.focused && editor.windowApp.empty());
+                if (windowChanged || pendingHint) {
+                    const auto attach = [&](ActivityHint &hint, bool browserHint) {
+                        if (!hint.focused) return;
+                        if (hint.windowApp.empty() && now - hint.at < 2s && window.valid &&
+                            (browserHint ? ContextAnalyzer::IsBrowser(window.app_id) :
+                                           IsEditorWindow(window.app_id))) {
+                            hint.windowId = window.window_id;
+                            hint.windowApp = window.app_id;
+                        } else if (hint.windowId != window.window_id || hint.windowApp != window.app_id) {
+                            hint = {};
+                        }
+                    };
+                    std::lock_guard lock(m_GlobalMutex);
+                    attach(m_BrowserHint, true);
+                    attach(m_EditorHint, false);
+                    browser = m_BrowserHint;
+                    editor = m_EditorHint;
+                    m_RawWindow = std::move(window);
+                    changed = true;
+                }
+                nextQuery = now + (eventDriven ? safetyPollEvery : std::chrono::seconds(m_Ping));
+            }
+        } else {
+            if (m_RawWindow.valid) {
+                m_RawWindow = {};
+                nextQuery = now;
+                changed = true;
+            }
+        }
+
+        const auto status = ResolveActivityStatus(mode == MonitoringMode::PrivacyPause,
+            mode == MonitoringMode::On, m_Idle->Suspended(), m_Idle->Locked(),
+            pomodoro == PomodoroPhase::Break, m_Idle->Inactive(), m_RawWindow);
+        if (status != previousStatus || pomodoro != previousPomodoro) changed = true;
+        std::unique_lock control(m_ControlMutex);
+        if (m_MonitoringGeneration.load() != monitoring || mode != m_Mode.load()) continue;
+
+        const auto observedAt = ToUnixTime(now);
+        std::optional<Intervention> intervention;
+        auto state = BehaviorState::UNKNOWN;
+        if (changed || now >= nextBehavior) {
+            std::lock_guard lock(m_BehaviorMutex);
+            m_Adaptive->Expire(observedAt);
+            if (changed) {
+                const auto previousActivity = std::exchange(activity, {});
+                measured = {};
+                if ((status == ActivityStatus::Active || status == ActivityStatus::Inactive) &&
+                    m_RawWindow.valid) {
+                    auto observed = m_RawWindow;
+                    const auto matches = [&](const ActivityHint &hint) {
+                        return hint.focused && hint.windowId == m_RawWindow.window_id &&
+                               hint.windowApp == m_RawWindow.app_id;
+                    };
+                    const auto subject = matches(browser) ? browser.subject : std::string{};
+                    const auto project = matches(editor) ? editor.subject : std::string{};
+                    if (matches(browser) && !browser.title.empty()) observed.title = browser.title;
+                    PlannedTask task = planned ? *planned : PlannedTask{};
+                    if (manual && (task.title.empty() || manual->title.empty() || manual->title == task.title)) {
+                        if (task.title.empty()) {
+                            task.title = manual->title;
+                            task.Prepare();
+                        }
+                        task.rules.appIds.insert(task.rules.appIds.end(),
+                                                 manual->rules.appIds.begin(), manual->rules.appIds.end());
+                        task.rules.titles.insert(task.rules.titles.end(),
+                                                 manual->rules.titles.begin(), manual->rules.titles.end());
+                    }
+                    const auto key = ContextAnalyzer::FeedbackKey(observed, subject, project, task.id);
+                    activity = ContextAnalyzer::Classify(observed, subject, project, task, *recurring,
+                                                          m_Adaptive->ActivityRule(key),
+                                                          &previousActivity);
+                    if (m_LocalInference && status == ActivityStatus::Active && !activity.ignored &&
+                        !task.title.empty() && activity.relevance < .6 &&
+                        !activity.strongEvidence) {
+                        std::lock_guard inputs(m_GlobalMutex);
+                        const bool haveResult = m_LocalResult.key == key &&
+                            m_LocalResult.monitoring == monitoring && m_LocalResult.task == m_TaskRequest;
+                        if (haveResult && m_LocalResult.relevance >= .85) {
+                            activity.relevance = .72;
+                            activity.category = task.category;
+                            activity.project = task.project.empty() ? task.title : task.project;
+                            activity.evidence = "local semantic match";
+                        } else if (!haveResult && now >= m_NextLocalRequest) {
+                            m_NextLocalRequest = now + 30s;
+                            m_LocalJob = LocalJob{key, {observed.app_id, observed.title.substr(0, 512),
+                                task.title.substr(0, 512), task.description.substr(0, 1024)},
+                                monitoring, m_TaskRequest};
+                            m_TaskWork.notify_one();
+                        }
+                    }
+                    if (status == ActivityStatus::Active || activity.passive) {
+                        measured = std::move(observed);
+                        if (!subject.empty()) measured.app_id = subject;
+                        measured.category = activity.category.empty() ? "Uncategorized" : activity.category;
+                    } else {
+                        activity = {};
+                        activity.task = task.id;
+                        activity.taskCategory = task.category;
+                    }
+                } else if (status == ActivityStatus::Break && planned) {
+                    activity.task = planned->id;
+                    activity.taskCategory = planned->category;
+                }
+            }
+            intervention = m_Adaptive->Observe(activity, status, pomodoro, observedAt);
+            state = m_Adaptive->State();
+            nextBehavior = now + (IsSequenceBoundary(status) ? 30s : behaviorSampleEvery);
+            if (state != BehaviorState::UNKNOWN && state != previousState)
+                nextBehavior = std::min(nextBehavior, now + 8s);
+        } else {
+            std::lock_guard lock(m_BehaviorMutex);
+            state = m_Adaptive->State();
+        }
+        seenInput = input;
+        previousStatus = status;
+        previousPomodoro = pomodoro;
+        previousState = state;
+
+        FocusState focusState = IDLE;
+        if (mode != MonitoringMode::On) focusState = DISABLE;
+        else if (measured.valid) {
+            if (activity.recurring || activity.relevance >= .7) focusState = FOCUSED;
+            else if (state == BehaviorState::DISTRACTION || state == BehaviorState::CONTEXT_SWITCHING)
+                focusState = UNFOCUSED;
+            else focusState = UNCLASSIFIED;
+        }
+
+        if (measured.valid) UpdateFocusInterval(now, focusState, measured);
+        else CloseFocusInterval(now);
+        if (status == ActivityStatus::Disabled && !m_Idle->Locked() && !m_Idle->Suspended())
+            UpdateMonitoringInterval(now, MONITORING_DISABLE);
+        else if (measured.valid && mode == MonitoringMode::On)
+            UpdateMonitoringInterval(now, MONITORING_ENABLE);
+        else
+            UpdateMonitoringInterval(now, std::nullopt);
+        {
+            std::lock_guard lock(m_GlobalMutex);
+            if (m_Mode.load() == MonitoringMode::On) {
+                m_Fw = measured;
+            }
+            m_CurrentState = focusState;
+        }
+        const auto trayState = focusState == UNCLASSIFIED ? IDLE : focusState;
+        m_Tray->SetTrayIcon(trayState);
+
+        if (intervention && m_Mode.load() == MonitoringMode::On) SayIntervention(*intervention);
+        if (measured.valid && state != BehaviorState::DEEP_WORK && status == ActivityStatus::Active)
+            UpdateHydration(now);
+
+        PublishLive();
+        control.unlock();
+        lastTick = now;
+        auto deadline = nextBehavior;
+        if (canRead) deadline = std::min(deadline, nextQuery);
+        if (pomodoro != PomodoroPhase::None) deadline = std::min(deadline, pomodoroEnds);
+        if (mode == MonitoringMode::Off) deadline = std::min(deadline, autoResume);
+        if (m_FocusInterval) deadline = std::min(deadline, m_FocusInterval->saved + focusFlushEvery);
+        if (m_MonitoringInterval)
+            deadline = std::min(deadline, m_MonitoringInterval->saved + focusFlushEvery);
+        WaitUntilNextDeadline(deadline);
     }
 
-    return binDir;
+    const auto now = Clock::now();
+    CloseFocusInterval(now);
+    UpdateMonitoringInterval(now, std::nullopt);
+    std::lock_guard lock(m_BehaviorMutex);
+    m_Adaptive->Boundary(ToUnixTime(now));
 }
 
-// ─────────────────────────────────────
-std::filesystem::path Concentrate::GetDBPath() {
-    const char *xdgDataHome = std::getenv("XDG_DATA_HOME");
-    std::filesystem::path baseDir;
-    if (xdgDataHome && *xdgDataHome) {
-        baseDir = xdgDataHome;
-    } else {
-        const char *home = std::getenv("HOME");
-        if (!home || !*home) {
-            std::cerr << "Error: HOME environment variable not set\n";
-            exit(1);
+void Concentrate::UpdateFocusInterval(Time now, FocusState state, const FocusedWindow &window) {
+    auto tracked = window;
+    {
+        std::lock_guard lock(m_BehaviorMutex);
+        if (!m_Adaptive->Config().storeWindowTitles) tracked.title.clear();
+    }
+    if (m_FocusInterval && (m_FocusInterval->window != tracked || m_FocusInterval->state != state))
+        CloseFocusInterval(now);
+    if (!m_FocusInterval) {
+        m_FocusInterval = FocusInterval{now, now, state, tracked};
+        m_SQLite->InsertEventNew(tracked.app_id, tracked.title, tracked.category, ToUnixTime(now),
+                                 ToUnixTime(now), 0, state);
+    } else if (now - m_FocusInterval->saved >= focusFlushEvery) {
+        const auto duration = std::chrono::duration<double>(now - m_FocusInterval->start).count();
+        m_SQLite->UpdateEventNew(tracked.app_id, tracked.title, tracked.category, ToUnixTime(now),
+                                 duration, state);
+        m_FocusInterval->saved = now;
+        std::lock_guard lock(m_GlobalMutex);
+        ++m_DataVersion;
+    }
+}
+
+void Concentrate::CloseFocusInterval(Time now) {
+    if (!m_FocusInterval) return;
+    const auto interval = std::move(*m_FocusInterval);
+    m_FocusInterval.reset();
+    if (now <= interval.saved) return;
+    const auto duration = std::chrono::duration<double>(now - interval.start).count();
+    const auto &window = interval.window;
+    if (!m_SQLite->UpdateEventNew(window.app_id, window.title, window.category, ToUnixTime(now),
+                                  duration, interval.state)) {
+        m_SQLite->InsertEventNew(window.app_id, window.title, window.category, ToUnixTime(interval.start),
+                                 ToUnixTime(now), duration, interval.state);
+    }
+    std::lock_guard lock(m_GlobalMutex);
+    ++m_DataVersion;
+}
+
+void Concentrate::UpdateMonitoringInterval(Time now, std::optional<MonitoringState> state) {
+    if (m_MonitoringInterval) {
+        auto &interval = *m_MonitoringInterval;
+        const bool close = state != interval.state;
+        if ((close && now > interval.saved) || now - interval.saved >= focusFlushEvery) {
+            const auto duration = std::chrono::duration<double>(now - interval.start).count();
+            m_SQLite->UpdateMonitoringSession(ToUnixTime(now), duration, interval.state);
+            interval.saved = now;
+            std::lock_guard lock(m_GlobalMutex);
+            ++m_DataVersion;
         }
-        baseDir = std::filesystem::path(home) / ".local" / "share";
+        if (close) m_MonitoringInterval.reset();
+    }
+    if (state && !m_MonitoringInterval) {
+        m_MonitoringInterval = MonitoringInterval{now, now, *state};
+        m_SQLite->InsertMonitoringSession(ToUnixTime(now), ToUnixTime(now), 0, *state);
+    }
+}
+
+void Concentrate::UpdateHydration(Time now) {
+    if (now - m_LastWeather >= 3h) {
+        {
+            std::lock_guard lock(m_GlobalMutex);
+            m_WeatherRequested = true;
+        }
+        m_TaskWork.notify_one();
+        m_LastWeather = now;
+    }
+    if (m_LastHydration == Time{}) {
+        m_LastHydration = now;
+        return;
+    }
+    if (now - m_LastHydration < 30min) return;
+    m_LastHydration = now;
+    m_Notification->SendHydrationPrompt("dialog-question", "Hydration Check",
+        fmt::format("Did you drink water? (~{:.2f} L since last reminder)",
+                    m_Hydration->GetLiters() / 20),
+        [this](const std::string &answer, double prompted, double answered) {
+            m_SQLite->InsertHydrationResponse(answer, prompted, answered);
+            std::lock_guard lock(m_GlobalMutex);
+            ++m_DataVersion;
+        });
+}
+
+void Concentrate::SayIntervention(const Intervention &item) {
+    static constexpr std::array<const char *, 6> titles{
+        "Return to your task?", "Several projects in a short time", "Time for a break?",
+        "Start a focus session?", "Update your planned task?", "A sustained focus session"};
+    static constexpr std::array<const char *, 6> messages{
+        "Your current activity has been outside the task for a while.",
+        "You have switched between projects several times recently.",
+        "You have been working for a while since your last break.",
+        "A Pomodoro may help you settle on the activity you want to work on.",
+        "If this activity is your priority, you can select it as your planned task.",
+        "You stayed with your task across a sustained stretch of work."};
+    const auto kind = static_cast<size_t>(item.kind);
+    Notification::Actions actions{{"helpful", "Helpful"}, {"not_helpful", "Not helpful"}};
+    if (item.kind != InterventionKind::RecognizeFocus) {
+        actions.emplace_back("remind_later", "Remind me later");
+        actions.emplace_back("intentional", "I'm doing this intentionally");
+    }
+    if (item.kind == InterventionKind::ReturnToTask || item.kind == InterventionKind::ReviseTask) {
+        actions.emplace_back("belongs", "This belongs to my task");
+        actions.emplace_back("ignore", "Ignore this activity");
     }
 
-    std::filesystem::path dbPath = baseDir / "concentrate" / "data.sqlite";
-    std::error_code ec;
-    std::filesystem::create_directories(dbPath.parent_path(), ec);
-    if (ec) {
-        std::cerr << "Error creating directories: " << ec.message() << "\n";
-        exit(1);
+    std::uint64_t generation;
+    {
+        std::lock_guard lock(m_BehaviorMutex);
+        generation = m_BehaviorGeneration;
     }
+    const auto monitoring = m_MonitoringGeneration.load();
+    auto id = std::make_shared<std::int64_t>(0);
+    m_Notification->SendActions("concentrate", titles[kind], messages[kind], actions,
+        [this, id, generation, monitoring](std::string_view action) {
+            if (*id == 0 || m_MonitoringGeneration.load() != monitoring) return;
+            if (const auto feedback = ParseFeedback(action)) {
+                std::lock_guard lock(m_BehaviorMutex);
+                if (m_BehaviorGeneration == generation && m_Adaptive->Feedback(*id, *feedback, WallTime()))
+                    InputChanged();
+            }
+        },
+        [this, id, item, generation, monitoring] {
+            std::lock_guard lock(m_BehaviorMutex);
+            if (m_BehaviorGeneration == generation && m_MonitoringGeneration.load() == monitoring)
+                *id = m_Adaptive->Delivered(item);
+        });
+}
 
-    return dbPath;
+Json Concentrate::CurrentWindow() {
+    std::lock_guard lock(m_GlobalMutex);
+    return m_Mode.load() == MonitoringMode::On ? WindowJson(m_Fw, m_CurrentState) : Json::object();
+}
+
+Json Concentrate::Settings() {
+    std::lock_guard lock(m_GlobalMutex);
+    const auto mode = m_Mode.load();
+    return {{"monitoring_enabled", mode == MonitoringMode::On}, {"monitoring_mode", ModeName(mode)},
+            {"current_task_id", m_TaskId}};
+}
+
+void Concentrate::PublishLive() {
+    Json live;
+    {
+        std::lock_guard lock(m_GlobalMutex);
+        const auto mode = m_Mode.load();
+        live = {{"current", mode == MonitoringMode::On ? WindowJson(m_Fw, m_CurrentState) : Json::object()},
+                {"monitoring_enabled", mode == MonitoringMode::On}, {"monitoring_mode", ModeName(mode)},
+                {"task_id", m_TaskId}, {"task_version", m_TaskVersion}, {"task_error", m_TaskError},
+                {"data_version", m_DataVersion}, {"pomodoro_version", m_PomodoroVersion}};
+    }
+    {
+        std::lock_guard lock(m_BehaviorMutex);
+        live["behavior"] = m_Adaptive->Snapshot();
+        live["behavior_version"] = m_Adaptive->HistoryVersion();
+    }
+    live["idle_protocol"] = m_Idle->WaylandAvailable();
+    live["lock_detection"] = m_Idle->LockAvailable();
+    m_Live.Publish(live);
+}
+
+void Concentrate::UpdatePomodoro(const Json &data) {
+    auto phase = PomodoroPhase::None;
+    auto ends = Time{};
+    if (data.value("is_running", false) && !data.value("is_paused", false)) {
+        const auto name = data.value("phase", "");
+        const double left = data.value("time_left", 0) -
+            std::max(0.0, WallTime() - data.value("updated_at", WallTime()));
+        if (left > 0 && left <= 4 * 3600) {
+            phase = name.starts_with("focus") ? PomodoroPhase::Focus : PomodoroPhase::Break;
+            ends = Clock::now() + std::chrono::milliseconds(static_cast<long>(left * 1000));
+        }
+    }
+    bool changed;
+    {
+        std::lock_guard lock(m_GlobalMutex);
+        changed = m_Pomodoro != phase || std::chrono::abs(m_PomodoroEnds - ends) > 1500ms;
+        if (changed) ++m_PomodoroVersion;
+        m_Pomodoro = phase;
+        m_PomodoroEnds = ends;
+    }
+    if (changed) InputChanged();
+}
+
+void Concentrate::RefreshDailyActivities() {
+    auto rows = m_SQLite->FetchRecurringTasks();
+    auto recurring = std::make_shared<std::vector<RecurringActivity>>();
+    for (const auto &row : rows) {
+        const auto name = row.value("name", "");
+        if (!name.empty()) recurring->push_back({name,
+            {RuleStrings(row, "app_ids"), RuleStrings(row, "app_titles")}});
+    }
+    {
+        std::lock_guard lock(m_ApiCacheMutex);
+        m_RecurringTasksCache = std::move(rows);
+    }
+    {
+        std::lock_guard lock(m_GlobalMutex);
+        m_DailyActivities = std::move(recurring);
+        ++m_DataVersion;
+    }
+    InputChanged();
+}
+
+void Concentrate::SetTask(std::string id) {
+    {
+        std::lock_guard lock(m_GlobalMutex);
+        if (m_TaskId == id) return;
+        m_SQLite->SetBehaviorValue("current_task_id", id);
+        m_TaskId = std::move(id);
+        auto placeholder = std::make_shared<PlannedTask>();
+        placeholder->id = m_TaskId;
+        m_Task = std::move(placeholder);
+        m_ManualTask.reset();
+        m_TaskDocument = {};
+        m_TaskError.clear();
+        ++m_TaskVersion;
+        ++m_TaskRequest;
+    }
+    m_TaskWork.notify_one();
+    InputChanged();
+}
+
+void Concentrate::RefreshTask(bool clearCache) {
+    {
+        std::lock_guard lock(m_GlobalMutex);
+        if (clearCache) {
+            m_SQLite->SetBehaviorValue("task_cache", nullptr);
+            auto placeholder = std::make_shared<PlannedTask>();
+            placeholder->id = m_TaskId;
+            m_Task = std::move(placeholder);
+            m_TaskDocument = {};
+            m_TaskError.clear();
+        }
+        ++m_TaskVersion;
+        ++m_TaskRequest;
+    }
+    m_TaskWork.notify_one();
+    InputChanged();
+}
+
+Json Concentrate::TaskDetail(const std::string &id) {
+    std::lock_guard lock(m_GlobalMutex);
+    if (!id.empty() && id == m_TaskId) return m_TaskDocument;
+    return nullptr;
+}
+
+void Concentrate::RunTaskWorker(std::stop_token stop) {
+    std::uint64_t handled = 0;
+    auto retryAt = Time::max();
+    auto retryDelay = 30s;
+    while (!stop.stop_requested()) {
+        std::string id;
+        std::uint64_t request;
+        bool weather, refresh;
+        std::optional<LocalJob> local;
+        {
+            std::unique_lock lock(m_GlobalMutex);
+            m_TaskWork.wait_until(lock, stop, retryAt, [&] {
+                return handled != m_TaskRequest || m_WeatherRequested || m_LocalJob.has_value();
+            });
+            if (stop.stop_requested()) return;
+            request = m_TaskRequest;
+            refresh = handled != request || Clock::now() >= retryAt;
+            if (handled != request) retryDelay = 30s;
+            handled = request;
+            weather = std::exchange(m_WeatherRequested, false);
+            local = std::exchange(m_LocalJob, std::nullopt);
+            id = m_TaskId;
+        }
+        if (refresh) retryAt = Time::max();
+        if (refresh && !id.empty()) {
+            try {
+                const auto space = m_Anytype->GetSpaceID();
+                auto saved = m_SQLite->BehaviorValue("task_cache");
+                auto accept = [&](const Json &task, bool persist) {
+                    auto context = std::make_shared<PlannedTask>(PlannedTask::FromTask(task));
+                    if (context->id != id) return false;
+                    {
+                        std::lock_guard lock(m_GlobalMutex);
+                        if (request != m_TaskRequest) return false;
+                        if (persist)
+                            m_SQLite->SetBehaviorValue("task_cache", {{"space", space}, {"task", task}});
+                        if (m_TaskDocument == task && m_TaskError.empty()) return true;
+                        m_Task = std::move(context);
+                        m_TaskDocument = task;
+                        m_TaskError.clear();
+                        ++m_TaskVersion;
+                    }
+                    InputChanged();
+                    return true;
+                };
+                if (saved.is_object() && saved.value("space", "") == space && saved.contains("task")) {
+                    std::lock_guard lock(m_GlobalMutex);
+                    if (request == m_TaskRequest && m_TaskDocument.is_null() &&
+                        saved["task"].value("id", "") == id) {
+                        m_Task = std::make_shared<PlannedTask>(PlannedTask::FromTask(saved["task"]));
+                        m_TaskDocument = saved["task"];
+                        ++m_TaskVersion;
+                        InputChanged();
+                    }
+                }
+                accept(m_Anytype->GetPage(id), true);
+            } catch (const AnytypeError &error) {
+                std::lock_guard lock(m_GlobalMutex);
+                if (request == m_TaskRequest) {
+                    if (error.Status() == 401 || error.Status() == 403 || error.Status() == 404 ||
+                        error.Status() == 400) {
+                        auto placeholder = std::make_shared<PlannedTask>();
+                        placeholder->id = id;
+                        m_Task = std::move(placeholder);
+                        m_TaskDocument = {};
+                        m_SQLite->SetBehaviorValue("task_cache", nullptr);
+                    }
+                    if (m_TaskError != error.what()) {
+                        m_TaskError = error.what();
+                        ++m_TaskVersion;
+                        InputChanged();
+                    }
+                }
+                if (error.Status() >= 500 || error.Status() == 429) {
+                    retryAt = Clock::now() + retryDelay;
+                    retryDelay = std::min(retryDelay * 2, 300s);
+                }
+            } catch (const std::exception &error) {
+                spdlog::warn("Could not refresh task context: {}", error.what());
+                retryAt = Clock::now() + retryDelay;
+            }
+        }
+        if (local && !stop.stop_requested() && m_Mode.load() == MonitoringMode::On &&
+            m_MonitoringGeneration.load() == local->monitoring) {
+            const auto deadline = Clock::now() + 4s;
+            double relevance = -1;
+            try {
+                relevance = m_LocalInference->Relevance(local->request, deadline, stop).value_or(-1);
+            } catch (const std::exception &) {
+                // Inference is optional and may be unavailable.
+            }
+            if (Clock::now() > deadline || !std::isfinite(relevance) || relevance > 1) relevance = -1;
+            std::lock_guard lock(m_GlobalMutex);
+            if (m_TaskRequest == local->task && m_MonitoringGeneration.load() == local->monitoring) {
+                m_LocalResult = {local->key, local->monitoring, local->task, relevance};
+                if (relevance >= .85) InputChanged();
+            }
+        }
+        if (weather && !stop.stop_requested()) {
+            try {
+                m_Hydration->Refresh();
+            } catch (const std::exception &error) {
+                spdlog::warn("Hydration weather update failed: {}", error.what());
+            }
+        }
+    }
+}
+
+std::filesystem::path Concentrate::GetBinaryPath() {
+    char buffer[PATH_MAX];
+    const auto len = readlink("/proc/self/exe", buffer, sizeof(buffer) - 1);
+    if (len < 0) throw std::runtime_error("Cannot locate the Concentrate executable.");
+    buffer[len] = '\0';
+    auto path = std::filesystem::path(buffer).parent_path();
+    if (path.filename() == "bin") path = path.parent_path() / "share" / "concentrate";
+    for (const auto &candidate : {path, std::filesystem::path("/usr/local/share/concentrate"),
+                                  std::filesystem::path("/usr/share/concentrate")}) {
+        if (std::filesystem::exists(candidate / "index.html")) return candidate;
+    }
+    return path;
+}
+
+std::filesystem::path Concentrate::GetDBPath() {
+    const char *data = std::getenv("XDG_DATA_HOME");
+    const char *home = std::getenv("HOME");
+    if ((!data || !*data) && (!home || !*home)) throw std::runtime_error("HOME is not set.");
+    const auto base = data && *data ? std::filesystem::path(data) : std::filesystem::path(home) / ".local/share";
+    const auto db = base / "concentrate" / "data.sqlite";
+    std::filesystem::create_directories(db.parent_path());
+    return db;
 }

@@ -3,6 +3,7 @@ import { TaskView } from "./views/taskView.js";
 import { HistoryManager } from "./modules/history.js";
 import { AnytypeManager } from "./modules/anytype.js";
 import { PomodoroManager } from "./modules/pomodoro.js";
+import { BehaviorView } from "./views/behaviorView.js";
 
 class FocusApp {
     constructor() {
@@ -13,7 +14,7 @@ class FocusApp {
         this.lastTasks = [];
         this.lastAnytypeSpaces = [];
         this.anytypeChallengeId = "";
-        this.currentTaskId = localStorage.getItem("currentTaskId") || null;
+        this.currentTaskId = null;
         this.lastFocusWarningKey = "";
         this.lastCurrentFocus = null;
         this.currentDurationValue = "25m";
@@ -39,8 +40,7 @@ class FocusApp {
             timeLeft: 25 * 60,
             interval: null,
             autoStartBreaks: true,
-            lastSavedAt: 0,
-            disabledMonitoring: false,
+            endsAt: 0,
         };
 
         // Keep default history filter mode
@@ -52,6 +52,7 @@ class FocusApp {
         this._history = new HistoryManager(this);
         this._anytype = new AnytypeManager(this);
         this._pomodoro = new PomodoroManager(this);
+        this._behavior = new BehaviorView();
 
         // Legacy behavior: wire pomodoro listeners immediately
         this.initPomodoro();
@@ -59,8 +60,8 @@ class FocusApp {
 }
 
 // Initialize the app when the window loads (matches legacy behavior)
-window.onload = function () {
+document.addEventListener("DOMContentLoaded", () => {
     const app = new FocusApp();
     app.init();
     window.focusApp = app;
-};
+});

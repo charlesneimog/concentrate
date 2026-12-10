@@ -1,0 +1,26 @@
+/* Native Shorts shelves and players, including dynamically inserted content. */
+ytd-reel-shelf-renderer,
+ytd-rich-shelf-renderer[is-shorts],
+ytd-shorts,
+ytd-reel-video-renderer,
+ytm-reel-shelf-renderer,
+ytm-shorts-lockup-view-model,
+ytm-shorts,
+yt-shorts-view-model,
+yt-shorts-lockup-view-model,
+ytd-rich-section-renderer:has(ytd-rich-shelf-renderer[is-shorts]),
+ytd-guide-entry-renderer:has(a[href="/shorts"], a[href^="/shorts/"], a[href^="/shorts?"]),
+ytd-mini-guide-entry-renderer:has(a[href="/shorts"], a[href^="/shorts/"], a[href^="/shorts?"]),
+ytd-rich-item-renderer:has(a[href^="/shorts/"]),
+ytd-video-renderer:has(a[href^="/shorts/"]),
+ytd-grid-video-renderer:has(a[href^="/shorts/"]),
+ytd-compact-video-renderer:has(a[href^="/shorts/"]),
+yt-lockup-view-model:has(a[href^="/shorts/"]),
+ytm-pivot-bar-item-renderer:has(a[href="/shorts"], a[href^="/shorts/"]),
+a[href="/shorts"],
+a[href^="/shorts/"],
+a[href^="/shorts?"],
+a[href^="https://www.youtube.com/shorts/"],
+a[href^="https://m.youtube.com/shorts/"] {
+    display: none !important;
+}

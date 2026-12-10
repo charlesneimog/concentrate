@@ -1,6 +1,8 @@
 async function readTextSafe(res) {
     try {
-        return await res.text();
+        const text = await res.text();
+        try { return JSON.parse(text)?.error || text; }
+        catch { return text; }
     } catch {
         return "";
     }
@@ -40,11 +42,11 @@ export async function loadVersion() {
 }
 
 // ─────────────────────────────────────
-export async function setMonitoringEnabled(enabled) {
+export async function setMonitoringEnabled(enabled, privacyPause) {
     const res = await fetch("/api/v1/monitoring", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ enabled: !!enabled }),
+        body: JSON.stringify({ enabled: !!enabled, privacy_pause: privacyPause }),
     });
     if (!res.ok) {
         const text = await readTextSafe(res);
@@ -312,7 +314,6 @@ export async function saveAnytypeSpace(spaceId) {
 }
 
 // ─────────────────────────────────────
-// BUG: Not implemented on the server
 export async function saveAnytypeConfig(apiKey, spaceId) {
     const res = await fetch("/api/v1/anytype/config", {
         method: "POST",
@@ -324,7 +325,6 @@ export async function saveAnytypeConfig(apiKey, spaceId) {
 }
 
 // ─────────────────────────────────────
-// BUG: Not implemented on the server
 export async function refreshAnytypeCache() {
     const res = await fetch("/api/v1/anytype/refresh", { method: "POST" });
     if (!res.ok) return { ok: false, errorText: await readTextSafe(res) };
@@ -370,4 +370,19 @@ export async function incrementPomodoroFocusComplete(focusSeconds) {
     });
     if (!res.ok) return null;
     return await res.json();
+}
+
+export async function loadLiveSnapshot() {
+    const res = await fetch("/api/v1/live", { cache: "no-store" });
+    return res.ok ? res.json() : null;
+}
+
+export async function loadAnytypeTask(id) {
+    const res = await fetch("/api/v1/anytype/task?id=" + encodeURIComponent(id), { cache: "no-store" });
+    return res.status === 200 ? res.json() : null;
+}
+
+export async function loadDashboard() {
+    const response = await fetch("/api/v1/dashboard", { cache: "no-store" });
+    return response.ok ? response.json() : null;
 }

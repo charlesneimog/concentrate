@@ -1,4 +1,6 @@
 #include "niri.hpp"
+#include "ipc_line.hpp"
+#include <sys/eventfd.h>
 
 #include <spdlog/spdlog.h>
 
@@ -44,7 +46,7 @@ bool NiriIPC::ConnectFd(int &fd) {
         return true;
     }
 
-    const int new_fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+    const int new_fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (new_fd < 0) {
         spdlog::error("Failed to create Niri socket: {}", std::strerror(errno));
         return false;
@@ -122,50 +124,6 @@ bool NiriIPC::SendAll(int fd, const void *data, std::size_t size) {
 }
 
 // ─────────────────────────────────────
-bool NiriIPC::ReadLine(int fd, std::string &out_line, std::string &buffer,
-                      std::chrono::milliseconds timeout) {
-    out_line.clear();
-
-    const auto find_newline = [&buffer]() -> std::size_t { return buffer.find('\n'); };
-
-    // Fast path: we already have a full line.
-    if (auto pos = find_newline(); pos != std::string::npos) {
-        out_line = buffer.substr(0, pos);
-        buffer.erase(0, pos + 1);
-        return true;
-    }
-
-    pollfd pfd;
-    pfd.fd = fd;
-    pfd.events = POLLIN;
-    pfd.revents = 0;
-
-    const int rc = ::poll(&pfd, 1, static_cast<int>(timeout.count()));
-    if (rc <= 0) {
-        return false;
-    }
-
-    if ((pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
-        return false;
-    }
-
-    char tmp[4096];
-    const ssize_t n = ::recv(fd, tmp, sizeof(tmp), 0);
-    if (n <= 0) {
-        return false;
-    }
-
-    buffer.append(tmp, static_cast<std::size_t>(n));
-
-    if (auto pos = find_newline(); pos != std::string::npos) {
-        out_line = buffer.substr(0, pos);
-        buffer.erase(0, pos + 1);
-        return true;
-    }
-
-    // No full line yet.
-    return false;
-}
 
 // ─────────────────────────────────────
 std::optional<nlohmann::json> NiriIPC::SendEnumRequest(const std::string &enum_name,
@@ -183,13 +141,14 @@ std::optional<nlohmann::json> NiriIPC::SendEnumRequest(const std::string &enum_n
 
     std::string buffer;
     std::string line;
-    if (!ReadLine(m_QueryFd, line, buffer, timeout)) {
+    if (!ReadIpcLine(m_QueryFd, line, buffer, timeout)) {
         // Either timeout or the connection got closed; keep behavior conservative.
         spdlog::debug("No response from niri IPC (timeout/disconnect)");
         DisconnectQuery();
         return std::nullopt;
     }
 
+    DisconnectQuery();
     try {
         return nlohmann::json::parse(line);
     } catch (const std::exception &e) {
@@ -214,7 +173,7 @@ bool NiriIPC::HasAnyOfKeys(const nlohmann::json &j, const std::vector<std::strin
 // ─────────────────────────────────────
 bool NiriIPC::StartEventStream(std::function<void(const nlohmann::json &event)> callback,
                               std::vector<std::string> only_events,
-                              std::chrono::milliseconds reconnect_delay) {
+                              std::function<void()> on_disconnect) {
     if (m_StreamRunning.load()) {
         return true;
     }
@@ -223,17 +182,20 @@ bool NiriIPC::StartEventStream(std::function<void(const nlohmann::json &event)> 
         return false;
     }
 
+    m_StreamCancel = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    if (m_StreamCancel < 0) return false;
     m_StopStream.store(false);
     m_StreamRunning.store(true);
 
     m_StreamThread = std::thread([this, callback, only_events = std::move(only_events),
-                                  reconnect_delay]() {
+                                  on_disconnect = std::move(on_disconnect)]() {
         while (!m_StopStream.load()) {
             // Establish a dedicated stream connection.
             CloseFd(m_StreamFd);
 
             if (!ConnectFd(m_StreamFd)) {
-                std::this_thread::sleep_for(reconnect_delay);
+                pollfd cancel{m_StreamCancel, POLLIN, 0};
+                    poll(&cancel, 1, 1000);
                 continue;
             }
 
@@ -241,7 +203,8 @@ bool NiriIPC::StartEventStream(std::function<void(const nlohmann::json &event)> 
             if (!SendAll(m_StreamFd, subscribe.data(), subscribe.size())) {
                 spdlog::debug("Failed to subscribe to Niri EventStream");
                 CloseFd(m_StreamFd);
-                std::this_thread::sleep_for(reconnect_delay);
+                pollfd cancel{m_StreamCancel, POLLIN, 0};
+                    poll(&cancel, 1, 1000);
                 continue;
             }
 
@@ -249,7 +212,7 @@ bool NiriIPC::StartEventStream(std::function<void(const nlohmann::json &event)> 
             std::string line;
 
             while (!m_StopStream.load()) {
-                if (!ReadLine(m_StreamFd, line, buffer, std::chrono::milliseconds(30000))) {
+                if (!ReadIpcLine(m_StreamFd, line, buffer, std::chrono::milliseconds(-1), m_StreamCancel)) {
                     // Reconnect.
                     break;
                 }
@@ -279,7 +242,9 @@ bool NiriIPC::StartEventStream(std::function<void(const nlohmann::json &event)> 
 
             CloseFd(m_StreamFd);
             if (!m_StopStream.load()) {
-                std::this_thread::sleep_for(reconnect_delay);
+                    if (on_disconnect) on_disconnect();
+                pollfd cancel{m_StreamCancel, POLLIN, 0};
+                    poll(&cancel, 1, 1000);
             }
         }
 
@@ -293,12 +258,17 @@ bool NiriIPC::StartEventStream(std::function<void(const nlohmann::json &event)> 
 // ─────────────────────────────────────
 void NiriIPC::StopEventStream() {
     m_StopStream.store(true);
+    if (m_StreamCancel >= 0) {
+        const std::uint64_t wake = 1;
+        (void)write(m_StreamCancel, &wake, sizeof(wake));
+    }
 
     if (m_StreamThread.joinable()) {
         m_StreamThread.join();
     }
 
     CloseFd(m_StreamFd);
+    CloseFd(m_StreamCancel);
     m_StreamRunning.store(false);
 }
 

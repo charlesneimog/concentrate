@@ -23,6 +23,7 @@ Concentrate is a Linux background service that tracks focused/unfocused time bas
 - Local web UI served from the binary
 - Hydration reminders with basic weather-based recommendations
 - SQLite storage and JSON API endpoints
+- Firefox extension blocks Instagram, Facebook, and YouTube Shorts while allowing regular YouTube videos
 
 ## Requirements
 
@@ -55,6 +56,29 @@ Optional logging flags:
 - `--logoff` (default)
 
 The server listens by default on http://localhost:7079. Use `--port` to change it.
+
+## Firefox website blocking
+
+The extension in `browser-extension/mozilla` blocks Instagram and Facebook (including
+their subdomains, `fb.com`, and `fb.watch`) and YouTube's `/shorts` routes. It also
+hides Shorts shelves, video cards, and navigation links on YouTube. Regular videos,
+search, subscriptions, and playlists remain available. Blocking is always active
+while the extension is enabled, even if the Concentrate service is not running or
+monitoring is paused.
+
+To load it for development:
+
+1. Open `about:debugging#/runtime/this-firefox` in Firefox.
+2. Click **Load Temporary Add-on** and select `browser-extension/mozilla/manifest.json`.
+3. If it is already loaded as a temporary add-on, click **Reload** instead. Reload
+   existing YouTube pages to apply the Shorts stylesheet.
+
+Temporary add-ons are removed when Firefox restarts. For a permanent installation
+in standard Firefox, this extension must be signed by Mozilla. Allow it in private
+windows through `about:addons` if blocking is also wanted there. The Chrome
+extension currently tracks focus only.
+
+Run the Firefox blocking checks with `node --test browser-extension/tests/blocker.test.cjs`.
 
 ## Install
 
