@@ -121,6 +121,7 @@ class SQLite {
     Json Messages(std::int64_t id, int limit, int offset, bool details);
     Json Activity(double from, double to, int limit);
     Json Evaluations(int limit, int offset, const std::string &schedule = {});
+    Json VisibilityPlan(const std::string &day, const std::string &space);
     std::int64_t SaveEvaluation(const Json &evaluation);
     void EvaluationFeedback(std::int64_t id, const std::string &feedback);
     void RecordActions(std::int64_t id, const Json &actions, const std::string &error);

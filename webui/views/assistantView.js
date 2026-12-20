@@ -640,6 +640,18 @@ export class AssistantView {
     }
 
     schedules(schedules) {
+        const enabled = schedules.visibility_07?.enabled && schedules.visibility_07.visibility;
+        const visibility = card(this.panel, `<h3>Professional visibility</h3>
+            <p>Every day at 07:00, plan up to three tasks for today. Review recorded work against the plan at 12:00, 17:00 and 22:00 local time. Missed reviews run when you return.</p>
+            <p>Enabling this routine allows the morning planner to create tasks in the selected Anytype space, including in Suggest mode. Observe mode keeps plans local. No posts or messages are sent.</p>
+            <p>Set your goals in AI Permissions. Plans, reviews and sync errors appear in AI Evaluations.</p>`);
+        button(visibility, enabled ? "Disable routine" : "Enable routine and task creation", async () => {
+            const space = enabled ? "" : await request("space");
+            if (!enabled && !space) throw new Error("Pair Anytype and choose a space in Tasks first.");
+            await request("visibility", { enabled: !enabled, space });
+            await this.open("Schedules");
+        });
+        button(visibility, "View evaluations", () => this.open("AI Evaluations"));
         const edit = (item) => {
             this.panel.replaceChildren();
             form(this.panel, "Schedule",
@@ -661,6 +673,7 @@ export class AssistantView {
         };
         button(this.panel, "New schedule", () => edit({ ...schedules.focus_check, name: "", objective: "" }));
         for (const item of Object.values(schedules)) {
+            if ("visibility" in item && !item.enabled) continue;
             const actions = card(this.panel, `<h3>${escape(item.name)} · ${item.enabled ? "Enabled" : "Disabled"}</h3>
                 <p>${escape(item.objective)}</p>
                 <span>${escape(item.agent)} · ${item.kind === "interval" ? "Every " + item.minutes + " min" : escape(item.kind + " " + item.at)}
@@ -671,6 +684,7 @@ export class AssistantView {
                 await this.refreshStatus();
             });
             button(actions, "Cancel", () => request("cancel", { key: "schedule/" + item.name }));
+            if ("visibility" in item) continue;
             button(actions, "Edit", () => edit(item));
             button(actions, item.enabled ? "Disable" : "Enable", async () => {
                 await request("schedule", { ...item, enabled: !item.enabled });
@@ -684,9 +698,15 @@ export class AssistantView {
         const rows = await request("evaluations", { offset });
         if (!rows.length) card(this.panel, "<p>Run a schedule to see its assessment here.</p>");
         for (const row of rows) {
+            const tasks = (row.tasks || []).map((title, index) => {
+                const state = row.executed[index]?.type || "local plan";
+                return `<li>${escape(title)} <small>· ${escape(state)}</small></li>`;
+            }).join("");
             const actions = card(this.panel, `<h3>${escape(row.schedule)} · ${escape(row.status)}</h3>
                 <small>${date(row.from)} – ${date(row.to)}</small><p>${escape(row.summary)}</p>
-                <strong>${escape(row.error || row.current_priority)}</strong>
+                ${tasks ? `<ol class="list-decimal pl-5">${tasks}</ol>` : ""}
+                <strong>${escape(row.current_priority)}</strong>
+                ${row.error ? `<p class="text-red-500">${escape(row.error)}</p>` : ""}
                 <details><summary>Evidence and actions (${row.executed.length})</summary><pre>${pretty(row)}</pre></details>
                 <p>${escape(row.feedback)}</p>`);
             button(actions, "Give feedback", async () => {

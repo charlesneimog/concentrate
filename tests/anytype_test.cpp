@@ -1,4 +1,5 @@
 #include "anytype.hpp"
+#include "assistant.hpp"
 #include "tools.hpp"
 
 #include <atomic>
@@ -27,6 +28,8 @@ struct FakeAnytype {
     std::atomic<bool> invalidPagination{false};
     std::atomic<bool> offline{false};
     std::atomic<bool> expired{false};
+    std::atomic<bool> writable{false};
+    std::atomic<int> creationCalls{0};
 
     static Json List(Json rows, int offset = 0, bool more = false) {
         return {{"data", std::move(rows)}, {"offset", offset}, {"limit", 200},
@@ -69,11 +72,12 @@ struct FakeAnytype {
             Send(response, {{"api_key", "issued-key"}, {"grant", {{"all_spaces", false},
                 {"space_ids", {"spaceabcdef.key"}}, {"permission", "read"}}}}, 201);
         });
-        server.Get("/v2/auth/whoami", [](const auto &request, auto &response) {
+        server.Get("/v2/auth/whoami", [this](const auto &request, auto &response) {
             const bool restricted = request.get_header_value("Authorization") == "Bearer issued-key";
+            const auto permission = writable ? "readwrite" : "read";
             Send(response, {{"api", {{"version", "v2"}}}, {"grant", {
-                {"restricted", restricted}, {"permission", "read"},
-                {"spaces", Json::array({{{"id", "spaceabcdef.key"}, {"permission", "read"}}})}
+                {"restricted", restricted}, {"permission", permission},
+                {"spaces", Json::array({{{"id", "spaceabcdef.key"}, {"permission", permission}}})}
             }}});
         });
         server.Get("/v2/spaces", [](const auto &request, auto &response) {
@@ -84,6 +88,18 @@ struct FakeAnytype {
             Send(response, List(Json::array({{{"id", "spaceabcdef.key"}, {"name", "Work"}}})));
         });
         const std::string root = "/v2/spaces/spaceabcdef.key";
+        server.Post(root + "/objects", [this](const httplib::Request &request, auto &response) {
+            ++creationCalls;
+            auto body = Json::parse(request.body);
+            const auto key = request.get_header_value("Idempotency-Key");
+            if (!writable || body["type"] != "task" || body["properties"]["done"] != false ||
+                !key.starts_with("concentrate-visibility-") || !key.ends_with("-1") ||
+                body["name"] != "[" + key.substr(23, 10) + "] Draft a demo") {
+                Send(response, {}, 400);
+                return;
+            }
+            Send(response, {{"id", "task1"}}, 201);
+        });
         server.Get(root + "/types/task", [](const auto &, auto &response) {
             Send(response, {{"type_settings", {{"property_definitions", Json::array({
                 {{"property", "done"}, {"format", "checkbox"}},
@@ -165,9 +181,105 @@ struct FakeAnytype {
         if (thread.joinable()) thread.join();
     }
 };
+
+void TestVisibility() {
+    FakeAnytype fake;
+    const auto endpoint = "http://127.0.0.1:" + std::to_string(fake.port);
+    auto load = [](const std::string &key) -> std::string {
+        return key == "api_key" ? "issued-key" : "spaceabcdef.key";
+    };
+    SQLite db(":memory:");
+    std::atomic<int> generations = 0;
+    auto loader = [&](const ModelOptions &, std::atomic<bool> &) {
+        return [&](const Json &, const Json &, const Output &, const std::string &schema) {
+            Json output = {{"summary", "Recorded progress"}, {"current_priority", "Demo"}};
+            if (Json::parse(schema)["properties"].contains("tasks")) {
+                ++generations;
+                output["tasks"] = {"Read paper", "Draft a demo"};
+            }
+            return Json{{"role", "assistant"}, {"content", output.dump()}};
+        };
+    };
+    auto idle = [](Assistant &assistant) {
+        for (int i = 0; i < 3000; ++i) {
+            const auto status = assistant.Request("status", Json::object());
+            if (status["active"] == "" && status["queued"] == 0) return;
+            std::this_thread::sleep_for(1ms);
+        }
+        Check(false, "visibility worker timeout");
+    };
+    {
+        Anytype api(endpoint, load);
+        Assistant assistant(db, api, [] {}, loader);
+        assistant.Request("model", {{"path", "/test.gguf"}});
+        assistant.Request("visibility", {{"enabled", true}, {"space", "spaceabcdef.key"}});
+        auto schedules = db.AssistantValue("schedules");
+        for (const std::string hour : {"07", "12", "17", "22"}) {
+            const auto &schedule = schedules.at("visibility_" + hour);
+            Check(schedule["at"] == hour + ":00" && schedule["weekdays"] == "0123456" &&
+                      schedule["enabled"] == true, "everyday visibility checkpoint");
+        }
+        assistant.Request("run", {{"name", "visibility_07"}});
+        idle(assistant);
+        const auto draft = db.Evaluations(1, 0, "visibility_07").at(0);
+        Check(generations == 1 && fake.creationCalls == 0 && draft["executed"].size() == 1 &&
+                  draft["error"].get<std::string>().contains("read/write"),
+              "retain draft and reuse matching open task under read-only grant");
+    }
+    fake.writable = true;
+    {
+        Anytype api(endpoint, load);
+        Assistant assistant(db, api, [] {}, loader);
+        for (int i = 0; i < 2; ++i) {
+            assistant.Request("run", {{"name", "visibility_07"}});
+            idle(assistant);
+        }
+        const auto rows = db.Evaluations(3, 0, "visibility_07");
+        Check(rows.size() == 1 && rows[0]["error"] == "" && rows[0]["executed"].size() == 2 &&
+                  fake.creationCalls == 1 && generations == 1, "resume once without duplicating tasks");
+    }
+    // Simulate logging in the day after all three reviews were missed.
+    const auto now = std::time(nullptr);
+    std::tm yesterday{};
+    localtime_r(&now, &yesterday);
+    yesterday.tm_mday--;
+    yesterday.tm_hour = yesterday.tm_min = yesterday.tm_sec = 0;
+    yesterday.tm_isdst = -1;
+    const auto midnight = std::mktime(&yesterday);
+    auto schedules = db.AssistantValue("schedules");
+    schedules["focus_check"]["enabled"] = false;
+    const std::vector<std::string> reviews{"visibility_12", "visibility_17", "visibility_22"};
+    for (const auto &name : reviews)
+        schedules[name]["next"] = Assistant::NextRun(schedules[name], midnight);
+    db.SaveAssistantValue("schedules", schedules);
+    {
+        Anytype api(endpoint, load);
+        Assistant assistant(db, api, [] {}, loader);
+        assistant.Observe({{"status", "active"}, {"window_id", 2}}, {}, [](auto &) {});
+        for (int i = 0; i < 3000; ++i) {
+            const auto state = assistant.Request("status", Json::object());
+            if (state["schedules"]["visibility_22"]["next"] > now &&
+                state["active"] == "" && state["queued"] == 0) break;
+            std::this_thread::sleep_for(1ms);
+        }
+        for (const auto &name : reviews) {
+            const auto history = db.Evaluations(3, 0, name);
+            Check(!history.empty() && history.back()["from"] == midnight &&
+                      history.back()["to"] == schedules[name]["next"] &&
+                      history.back()["status"] == "reviewed" &&
+                      db.AssistantValue("schedules")[name]["next"] > now,
+                  "catch up each missed review using its original local cutoff");
+        }
+        Check(fake.creationCalls == 1, "reviews cannot create tasks");
+        assistant.Request("visibility", {{"enabled", false}});
+        Check(db.AssistantValue("schedules")["visibility_07"]["next"] == 0,
+              "turn off task creation");
+    }
+}
 }
 
 void TestAnytype() {
+    TestVisibility();
     FakeAnytype fake;
     std::map<std::string, std::string> secrets{{"api_key", "legacy-key"}, {"default_space_id", "spaceabcdef.key"}};
     Anytype api("http://127.0.0.1:" + std::to_string(fake.port),

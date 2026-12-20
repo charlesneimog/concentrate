@@ -282,6 +282,8 @@ void Assistant::Configure(const std::string &action, const Json &body) {
     } else if (action == "schedule") {
         const auto name = Text(body, "name", 64);
         Name(name);
+        Require(!m_Schedules.contains(name) || !m_Schedules.at(name).contains("visibility"),
+                "Manage this schedule under Professional visibility.");
         Only(body, m_Schedules.at("focus_check"));
         ValidateSchedule(body);
         Require(m_Config.at("agents").contains(Text(body, "agent", 64)), "Unknown agent.");
@@ -398,7 +400,10 @@ Json Assistant::Request(const std::string &action, const Json &body) {
                                                  : m_Config["model"]["path"].get<std::string>();
         return {{"id", m_Db.CreateConversation(Text(body, "title", 200), path, agent)}};
     }
-    if (action == "rename" || action == "delete") {
+    if (action == "visibility") {
+        const bool enabled = body.at("enabled").get<bool>();
+        ConfigureVisibility(enabled, enabled ? Text(body, "space", 512) : "");
+    } else if (action == "rename" || action == "delete") {
         const auto key = "chat/" + std::to_string(id);
         Require(key != m_Active &&
                     !std::ranges::any_of(m_Queue, [&](auto &job) { return job.key == key; }),
@@ -484,6 +489,10 @@ void Assistant::Run(std::stop_token stop) {
             auto deadline = unloadAt;
             for (auto &[name, schedule] : m_Schedules.items()) {
                 if (schedule["enabled"] != true) continue;
+                if (auto retry = m_RetryAt.find(name); retry != m_RetryAt.end() && now < retry->second) {
+                    deadline = std::min(deadline, retry->second);
+                    continue;
+                }
                 const bool interval = schedule["kind"] == "interval";
                 auto due = interval
                                ? m_Deadlines.at(name)
@@ -523,7 +532,9 @@ void Assistant::Run(std::stop_token stop) {
             lock.unlock();
             std::string error;
             try {
-                if (job.scheduled)
+                if (job.scheduled && job.body.contains("visibility"))
+                    Visibility(job.body, config);
+                else if (job.scheduled)
                     Evaluate(job, config);
                 else if (job.key == "load")
                     Load(config);
@@ -544,6 +555,23 @@ void Assistant::Run(std::stop_token stop) {
             if (job.scheduled && (!m_Stopped || error.empty())) {
                 const auto name = job.body.at("name").get<std::string>();
                 auto &schedule = m_Schedules.at(name);
+                if (schedule.contains("visibility")) {
+                    if (!schedule["enabled"].get<bool>() || job.body["next"] != schedule["next"])
+                        continue;
+                    // A failed sync keeps its original deadline and saved draft across restarts.
+                    if (!error.empty() && !m_Cancelled && schedule["next"] <= Now()) {
+                        m_RetryAt[name] = Clock::now() + 15min;
+                        continue;
+                    }
+                    m_RetryAt.erase(name);
+                    if (schedule["next"] <= Now() && name != "visibility_07") {
+                        // Advance one checkpoint at a time, even across midnight.
+                        schedule["next"] = NextRun(schedule, schedule["next"].get<std::time_t>());
+                        schedule["last"] = Now();
+                        m_Db.SaveAssistantValue("schedules", m_Schedules);
+                        continue;
+                    }
+                }
                 schedule["last"] = Now();
                 if (schedule["next"] <= schedule["last"] ||
                     (automatic && schedule["next"] == job.body["next"]))

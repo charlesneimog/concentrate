@@ -48,6 +48,8 @@ class Anytype {
     nlohmann::json GetTasks(bool refresh = false);
     nlohmann::json GetCategoriesOfTasks();
     nlohmann::json GetPage(const std::string &id);
+    std::string CreateDailyTask(const std::string &space, const std::string &day,
+                                const std::string &title, int slot);
 
   private:
     using Json = nlohmann::json;
@@ -58,6 +60,7 @@ class Anytype {
     Json ReadPages(const std::string &path, const std::string &key, const Json *body = nullptr);
     Json ValidateKey(const std::string &key);
     std::string SpacePath(const std::string &key, const std::string &space);
+    std::string WritableSpace(const std::string &key, const std::string &space);
     std::string ResolveSpace(const std::string &key, const std::string &space);
     const Json &TaskProperties(const std::string &path, const std::string &key);
     const Json &PropertyOptions(const std::string &path, const std::string &key,

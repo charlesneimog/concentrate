@@ -349,6 +349,22 @@ void SQLite::EvaluationFeedback(std::int64_t id, const std::string &feedback) {
     row.Write();
 }
 
+Json SQLite::VisibilityPlan(const std::string &day, const std::string &space) {
+    std::lock_guard lock(m_DbMutex);
+    Statement row(m_Db, R"sql(
+        SELECT id,assessment,executed FROM ai_evaluations WHERE schedule='visibility_07'
+        AND json_extract(assessment,'$.day')=? AND json_extract(assessment,'$.space')=?
+        AND json_type(assessment,'$.tasks')='array' ORDER BY id DESC LIMIT 1
+    )sql");
+    row.Bind(1, day);
+    row.Bind(2, space);
+    if (!row.Row()) return nullptr;
+    auto plan = Json::parse(row.Text(1));
+    plan["id"] = row.Integer(0);
+    plan["executed"] = Json::parse(row.Text(2));
+    return plan;
+}
+
 Json SQLite::Evaluations(int limit, int offset, const std::string &schedule) {
     std::lock_guard lock(m_DbMutex);
     Statement rows(m_Db, "SELECT id,at,assessment,executed,error,feedback FROM ai_evaluations "

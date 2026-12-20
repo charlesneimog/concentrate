@@ -427,13 +427,8 @@ Json Anytype::NormalizeTask(const Json &object, const Options &options) {
     };
 }
 
-// Export is a dashboard action. No write capability is registered with the model.
-std::string Anytype::ExportExchange(const std::string &space, const std::string &title,
-                                    const std::string &object, const std::string &markdown,
-                                    const std::string &replay) {
-    std::lock_guard lock(m_Mutex);
+std::string Anytype::WritableSpace(const std::string &key, const std::string &space) {
     if (space != GetSpaceID()) throw AnytypeError(409, "The selected Anytype space changed.");
-    const auto key = m_Load("api_key");
     const auto path = SpacePath(key, space);
     const auto &grant = m_Identity.at("grant");
     auto permission = grant.value("permission", "");
@@ -441,7 +436,43 @@ std::string Anytype::ExportExchange(const std::string &space, const std::string 
         if (Field(row, "id") == space && permission != "read")
             permission = row.value("permission", permission);
     if (permission != "readwrite")
-        throw AnytypeError(403, "Saving a conversation requires write access to this space.");
+        throw AnytypeError(403, "Anytype requires read/write access to the selected space.");
+    return path;
+}
+
+// Only the opted-in morning planner calls this. The model cannot choose the space,
+// object type, date, properties or idempotency key.
+std::string Anytype::CreateDailyTask(const std::string &space, const std::string &day,
+                                    const std::string &title, int slot) {
+    std::lock_guard lock(m_Mutex);
+    const auto key = m_Load("api_key");
+    const auto path = WritableSpace(key, space);
+    const auto &fields = TaskProperties(path, key);
+    Json properties = {{"done", false}};
+    std::string name = "[" + day + "] " + title;
+    for (const char *date : {"due_date", "deadline", "scheduled_date", "date"}) {
+        if (std::ranges::any_of(fields, [&](const auto &field) {
+                return Field(field, "property") == date && Field(field, "format") == "date";
+            })) {
+            properties[date] = day;
+            name = title;
+            break;
+        }
+    }
+    const Json body = {{"type", "task"}, {"name", name}, {"properties", properties}};
+    const auto replay = "concentrate-visibility-" + day + "-" + std::to_string(slot);
+    const auto result = Request(path + "/objects", key, &body, replay);
+    m_TaskPath.clear();
+    return PathPart(result.at("id").get<std::string>());
+}
+
+// Export is a dashboard action. No write capability is registered with the model.
+std::string Anytype::ExportExchange(const std::string &space, const std::string &title,
+                                    const std::string &object, const std::string &markdown,
+                                    const std::string &replay) {
+    std::lock_guard lock(m_Mutex);
+    const auto key = m_Load("api_key");
+    const auto path = WritableSpace(key, space);
     if (!object.empty()) {
         const Json append = {{"op", "insert_blocks"}, {"markdown", markdown}};
         const Json body = {{"ops", Json::array({append})}};

@@ -45,6 +45,10 @@ class Assistant {
     void Load(const Json &config);
     void ChatTurn(const Job &job, const Json &config);
     void Evaluate(const Job &job, const Json &config);
+    Json Assessment(const Json &config, const std::string &name, const std::string &instructions,
+                    const Json &context, const Json &schema);
+    void ConfigureVisibility(bool enabled, const std::string &space);
+    void Visibility(const Json &schedule, const Json &config);
     Registry LocalTools(const Json &agent);
     Json Current();
     Json Apply(const std::string &action, const Json &args, bool manual,
@@ -73,6 +77,7 @@ class Assistant {
     Json m_Rules;
     Json m_Current = Json::object();
     std::map<std::string, Clock::time_point> m_Deadlines;
+    std::map<std::string, Clock::time_point> m_RetryAt;
     std::deque<Job> m_Queue;
     std::string m_Active;
     std::string m_Status = "Idle";
