@@ -66,7 +66,8 @@ The server listens by default on http://localhost:7079. Use `--port` to change i
 ## Local assistant
 
 Open [Concentrate](http://localhost:7079/) to start in **AI Chat**.
-Select a model, enter the absolute path to a local GGUF with a chat template and save.
+Pick a GGUF from `~/Models` in the chat toolbar. Under **Manage → Model Settings**,
+choose a default for new chats and scheduled analyses, or enter a custom path.
 **Chat History** reopens conversations. **Manage** opens agents, schedules,
 evaluations, rules, model settings and permissions. Choose **Tasks View** for
 Focus Session alongside the same conversation.

@@ -9,8 +9,11 @@ for agents, schedules, evaluations, focus rules, model settings and permissions.
 or reply in progress. On narrow screens the conversation appears below the focus
 header. **Expand** returns to full chat.
 
-1. Use **Select a model** to set an absolute path to a trusted local GGUF with
-   a chat template. Save the settings. Load explicitly or send a message to load
+1. Pick a trusted GGUF with a chat template from the chat toolbar. Concentrate
+   lists files in `~/Models` and its subfolders. Under **Manage → Model Settings**,
+   choose a **Default model** and click **Save default** to use it for new chats
+   and scheduled analyses. **Custom path** accepts an absolute path elsewhere.
+   Reopening a chat restores the model used for its last message. Models load
    on demand. Tool agents require a template with tool calling support.
 2. Enter goals under **AI Permissions**. Use **Agents** to edit individual
    Markdown prompts and enable only the tool groups you need. An agent with no

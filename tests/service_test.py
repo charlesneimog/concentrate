@@ -254,10 +254,11 @@ def test_niri(binary, root, env):
         assert call(port, base + "models", {}) == []
         models = root / "Models"
         (models / "nested").mkdir(parents=True)
-        for name in ("a.gguf", "nested/b model.GGUF", "Modelfile", "a.gguf.metadata"):
+        for name in ("a.gguf", "nested/a.gguf", "nested/b model.GGUF", "Modelfile", "a.gguf.metadata"):
             (models / name).touch()
         assert call(port, base + "models", {}) == [
-            {"name": name, "path": str(models / name)} for name in ("a.gguf", "nested/b model.GGUF")
+            {"name": Path(name).stem, "path": str(models / name)}
+            for name in ("a.gguf", "nested/a.gguf", "nested/b model.GGUF")
         ]
         assert call(port, base + "config", {})["permissions"]["mode"] == "suggest"
         call(port, base + "config", {}, {"Origin": "https://example.org"}, status=403)

@@ -31,6 +31,26 @@ function options(values, selected) {
     return values.map((value) => `<option ${value === selected ? "selected" : ""} value="${escape(value)}">${escape(value)}</option>`).join("");
 }
 
+// Keep the path as the file identity, including for models saved outside ~/Models.
+function modelChoices(models, saved, current) {
+    const choices = new Map(models.map(({ path, name }) => [path, name]));
+    for (const path of [saved, current]) {
+        if (path && !choices.has(path)) choices.set(path, path.split("/").pop().replace(/\.gguf$/i, ""));
+    }
+    const counts = new Map();
+    for (const name of choices.values()) counts.set(name, (counts.get(name) || 0) + 1);
+    const used = new Set();
+    for (const [path, name] of choices) {
+        const folder = path.split("/").at(-2);
+        const base = counts.get(name) > 1 && folder ? `${name} (${folder})` : name;
+        let label = base;
+        for (let i = 2; used.has(label); i++) label = `${base} · ${i}`;
+        used.add(label);
+        choices.set(path, label);
+    }
+    return choices;
+}
+
 function input(label, name, value, type = "text") {
     const field = type === "textarea"
         ? `<textarea name="${name}" rows="4">${escape(value)}</textarea>`
@@ -158,7 +178,7 @@ export class AssistantView {
                 return this.open("Model Settings");
             }
             this.chatModel = picker.value;
-            picker.title = this.selectedModel;
+            picker.title = picker.selectedOptions[0].text;
             if (!this.id) await this.messages();
             await this.refreshStatus();
         });
@@ -244,7 +264,9 @@ export class AssistantView {
         this.panel.replaceChildren();
         this.panel.scrollTop = 0;
         this.config = await request("config");
-        if (section === "AI Chat" || section === "Model Settings") this.models = await request("models");
+        if (section === "AI Chat" || section === "Model Settings") {
+            this.models = modelChoices(await request("models"), this.config.model.path, this.selectedModel);
+        }
         await this.refreshStatus();
         if (this.section !== section) return;
         const { agents, model } = this.config;
@@ -274,19 +296,15 @@ export class AssistantView {
 
     chatModelPicker() {
         const picker = element("model");
-        const paths = new Map(this.models.map(({ path, name }) => [path, name]));
         const saved = this.config.model.path;
-        for (const path of [saved, this.selectedModel]) {
-            if (path && !paths.has(path)) paths.set(path, path);
-        }
         picker.replaceChildren();
         if (!this.selectedModel) picker.add(new Option("Select a model", ""));
-        for (const [path, name] of paths) {
+        for (const [path, name] of this.models) {
             picker.add(new Option(name + (path === saved ? " (default)" : ""), path));
         }
         picker.add(new Option("Model settings…", "settings"));
         picker.value = this.selectedModel;
-        picker.title = this.selectedModel || "Select a model";
+        picker.title = picker.selectedOptions[0].text;
     }
 
     async conversation(row) {
@@ -544,10 +562,9 @@ export class AssistantView {
         const picker = element("default-model");
         const path = actions.parentElement.elements.path;
         picker.add(new Option("No default", ""));
-        for (const item of this.models) picker.add(new Option(item.name, item.path));
+        for (const [file, name] of this.models) picker.add(new Option(name, file));
         picker.add(new Option("Custom path…", "custom"));
         picker.value = model.path;
-        if (picker.selectedIndex < 0) picker.value = "custom";
         const updatePath = () => {
             const custom = picker.value === "custom";
             path.parentElement.hidden = !custom;
@@ -556,7 +573,7 @@ export class AssistantView {
         };
         picker.onchange = updatePath;
         updatePath();
-        if (!this.models.length) picker.parentElement.insertAdjacentHTML("afterend",
+        if (!this.models.size) picker.parentElement.insertAdjacentHTML("afterend",
             "<p>No GGUF files found in ~/Models. Choose a custom path or add files and reopen Model Settings.</p>");
         button(actions, "Load default", () => request("load"));
         button(actions, "Unload", () => request("unload"));

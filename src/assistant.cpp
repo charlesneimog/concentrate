@@ -54,10 +54,12 @@ Json LocalModels() {
     for (; it != fs::recursive_directory_iterator(); it.increment(error)) {
         const auto &path = it->path();
         if (IsGGUF(path) && it->is_regular_file(error))
-            models.push_back({{"path", path.string()}, {"name", path.lexically_relative(root).string()}});
+            models.push_back({{"path", path.string()}, {"name", path.stem().string()}});
     }
-    std::sort(models.begin(), models.end(),
-              [](const Json &a, const Json &b) { return a.at("name") < b.at("name"); });
+    std::sort(models.begin(), models.end(), [](const Json &a, const Json &b) {
+        if (a.at("name") == b.at("name")) return a.at("path") < b.at("path");
+        return a.at("name") < b.at("name");
+    });
     return models;
 }
 
