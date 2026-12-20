@@ -15,6 +15,7 @@ class Window {
     Window();
     ~Window();
     FocusedWindow GetFocusedWindow();
+    bool WindowAction(const FocusedWindow &expected, bool close, std::int64_t id);
     bool StartEventStream(const std::function<void()> &on_relevant_event,
                           const std::function<void()> &on_disconnect);
     void StopEventStream();

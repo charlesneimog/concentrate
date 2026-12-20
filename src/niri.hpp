@@ -31,6 +31,8 @@ class NiriIPC {
                                        std::chrono::milliseconds timeout =
                                            std::chrono::milliseconds(1000));
 
+    bool WindowAction(bool close, std::int64_t id);
+
     // Event stream connection (long-lived).
     bool StartEventStream(std::function<void(const nlohmann::json &event)> callback,
                           std::vector<std::string> only_events,
@@ -40,6 +42,7 @@ class NiriIPC {
 
   private:
     static std::string GetEnvSocketPath();
+    std::optional<nlohmann::json> Query(const nlohmann::json &message, std::chrono::milliseconds timeout);
     bool ConnectFd(int &fd);
     static void CloseFd(int &fd);
     bool SendAll(int fd, const void *data, std::size_t size);

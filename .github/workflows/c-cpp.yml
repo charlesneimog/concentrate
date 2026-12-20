@@ -29,6 +29,8 @@ jobs:
             ninja-build \
             pkg-config \
             libzstd-dev \
+            libxml2-dev \
+            libssl-dev \
             libsqlite3-dev \
             libdbus-1-dev \
             libsecret-1-dev \
@@ -63,7 +65,7 @@ jobs:
       - name: Build
         shell: bash
         run: |
-          cmake --build build --config ${{ env.BUILD_TYPE }}
+          cmake --build build --parallel 3 --config ${{ env.BUILD_TYPE }}
 
       - name: Test
         run: ctest --test-dir build --output-on-failure

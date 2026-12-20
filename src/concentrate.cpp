@@ -107,6 +107,7 @@ Concentrate::Concentrate(unsigned port, unsigned ping, LogLevel logLevel)
     m_Tray = std::make_unique<TrayIcon>();
     m_Tray->Start("Concentrate", [this] { WakeScheduler(); });
 
+    m_Assistant = std::make_unique<Assistant>(*m_SQLite, *m_Anytype, [this] { InputChanged(); });
     m_TaskWorker = std::jthread([this](std::stop_token stop) { RunTaskWorker(stop); });
     if (!InitServer()) {
         spdlog::error("Could not listen on localhost:{}", m_Port);
@@ -124,6 +125,7 @@ int Concentrate::Run() {
 
 Concentrate::~Concentrate() {
     m_Live.Stop();
+    m_Assistant->Stop();
     m_Server.stop();
     if (m_ServerThread.joinable()) m_ServerThread.join();
     m_TaskWorker.request_stop();
@@ -184,6 +186,7 @@ bool Concentrate::SetMonitoring(MonitoringMode mode, bool explicitPrivacy, bool 
     if (mode == MonitoringMode::Off) m_DisabledSince = Clock::now();
     ++m_MonitoringGeneration;
     if (mode != MonitoringMode::On) {
+        m_Assistant->PauseMonitoring();
         std::lock_guard inputs(m_GlobalMutex);
         m_BrowserHint = {};
         m_EditorHint = {};
@@ -436,6 +439,32 @@ void Concentrate::RunMainLoop() {
         if (measured.valid && state != BehaviorState::DEEP_WORK && status == ActivityStatus::Active)
             UpdateHydration(now);
 
+        try {
+            bool titles, postponed;
+            {
+                std::lock_guard lock(m_BehaviorMutex);
+                postponed = m_Adaptive->Postponed(activity.feedbackKey, observedAt);
+                titles = m_Adaptive->Config().storeWindowTitles;
+            }
+            Json current = {{"status", ActivityStatusName(status)}};
+            if (status == ActivityStatus::Active && measured.valid) {
+                current.update({{"app", m_RawWindow.app_id}, {"title", measured.title},
+                    {"window_id", measured.window_id}, {"website", activity.subject},
+                    {"focus", pomodoro == PomodoroPhase::Focus}, {"titles", titles},
+                    {"task", planned ? planned->title : ""}, {"project", activity.project},
+                    {"category", measured.category}, {"state", focusState},
+                    {"postponed", postponed}, {"exempt", postponed || activity.ignored || activity.recurring || activity.relevance >= .7}});
+            } else if (status == ActivityStatus::Active) current["status"] = "no_window";
+            m_Assistant->Observe(current, [this](bool close, std::int64_t id) {
+                return m_Window->WindowAction(m_RawWindow, close, id);
+            }, [this](const std::string &message) {
+                auto *escaped = g_markup_escape_text(message.c_str(), -1);
+                m_Notification->SendNotification("concentrate", "Concentrate", escaped);
+                g_free(escaped);
+            });
+        } catch (const std::exception &error) {
+            spdlog::warn("Assistant observation failed: {}", error.what());
+        }
         PublishLive();
         control.unlock();
         lastTick = now;

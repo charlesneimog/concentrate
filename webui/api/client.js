@@ -386,3 +386,14 @@ export async function loadDashboard() {
     const response = await fetch("/api/v1/dashboard", { cache: "no-store" });
     return response.ok ? response.json() : null;
 }
+
+// ─────────────────────────────────────
+export async function assistantRequest(action, body = {}) {
+    const response = await fetch("/api/v1/ai/" + action, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+    });
+    if (!response.ok) throw new Error(await readTextSafe(response) || "Assistant request failed.");
+    return action === "chat" ? response : response.json();
+}

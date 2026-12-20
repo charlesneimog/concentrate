@@ -33,6 +33,7 @@ SQLite::SQLite(const std::string &db_path) : m_Db(nullptr), m_DbPath(db_path) {
     try {
         Init();
         MigrateBehavior();
+        MigrateAssistant();
         PrepareStatements();
     } catch (...) {
         sqlite3_close(m_Db);

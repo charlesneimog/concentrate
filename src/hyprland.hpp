@@ -28,6 +28,7 @@ class HyprlandIPC {
         const std::string &rq,
       std::chrono::milliseconds timeout = std::chrono::milliseconds(1000)) const;
 
+    bool WindowAction(bool close, std::int64_t id) const;
     FocusedWindow GetFocusedWindow() const;
 
     // Socket2 event stream. Callback receives the full raw event line.

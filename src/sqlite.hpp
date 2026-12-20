@@ -109,6 +109,25 @@ class SQLite {
     void RecordOutcome(std::int64_t id, std::string_view outcome, double at);
     nlohmann::json BehaviorHistory(int days);
 
+    // Local assistant
+    using Json = nlohmann::json;
+    std::int64_t CreateConversation(const std::string &title, const std::string &model, const Json &agent);
+    void EditConversation(std::int64_t id, const std::string &title, bool remove);
+    void SaveTurn(std::int64_t id, const std::string &prompt, const std::string &answer,
+                  const Json &metadata, const Json &tools);
+    Json Conversations(const std::string &query, int limit, int offset, std::int64_t id = 0);
+    Json ExportExchange(std::int64_t id, const std::string &space, std::int64_t through);
+    void MarkExported(std::int64_t id, const std::string &space, std::int64_t message, const std::string &object);
+    Json Messages(std::int64_t id, int limit, int offset, bool details);
+    Json Activity(double from, double to, int limit);
+    Json Evaluations(int limit, int offset, const std::string &schedule = {});
+    std::int64_t SaveEvaluation(const Json &evaluation);
+    void EvaluationFeedback(std::int64_t id, const std::string &feedback);
+    void RecordActions(std::int64_t id, const Json &actions, const std::string &error);
+    Json AssistantValue(const std::string &key);
+    void SaveAssistantValue(const std::string &key, const Json &value, const Json &audit = nullptr);
+    Json AssistantAudit(int offset);
+
     SQLite(const SQLite &) = delete;
 
   private:
@@ -119,6 +138,8 @@ class SQLite {
 
     void Init();
     void MigrateBehavior();
+    void MigrateAssistant();
+    bool m_ChatSearch = false;
     void PrepareStatements();
     void UpsertCategory(const std::string &category, const nlohmann::json &allowedAppIds,
                         const nlohmann::json &allowedTitles);

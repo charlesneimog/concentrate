@@ -587,13 +587,14 @@ export class PomodoroManager {
                 <p class="font-semibold">${message}</p>
                 <p class="text-sm opacity-75">Pomodoro Timer</p>
             </div>
-            <button onclick="this.parentElement.parentElement.classList.add('hidden')" 
+            <button type="button"
                     class="ml-4 text-gray-500 hover:text-gray-700 dark:text-gray-400 dark:hover:text-gray-200">
                 <span class="material-symbols-outlined">close</span>
             </button>
         </div>
     `;
 
+        notification.querySelector("button").onclick = () => notification.classList.add("hidden");
         notification.className = notification.className.replace(/bg-\S+ text-\S+/, "");
         if (document.documentElement.classList.contains("dark")) {
             notification.classList.add("bg-gray-800", "text-white", "border", "border-gray-700");

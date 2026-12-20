@@ -1,4 +1,5 @@
 #include "anytype.hpp"
+#include "tools.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -102,6 +103,16 @@ struct FakeAnytype {
         server.Post(root + "/search", [this](const httplib::Request &request, auto &response) {
             ++searchCalls;
             const auto body = Json::parse(request.body);
+            if (request.get_param_value("limit") == "100") {
+                if (body.at("fields") != Json::array({"category", "done", "priority", "project"})) {
+                    Send(response, {}, 400);
+                    return;
+                }
+                const bool done = body.value("filter", "") == "done = true";
+                Send(response, List(Json::array({{{"id", "task1"}, {"name", "Read paper"},
+                    {"type", "task"}, {"properties", {{"done", done}, {"project", "Research"}}}}})));
+                return;
+            }
             const bool searchContract = body.value("type", "") == "task" &&
                 body.value("filter", "") == "done = false" &&
                 body.at("fields").is_array() && !body.contains("offset") && !body.contains("limit") &&
@@ -192,6 +203,21 @@ void TestAnytype() {
     Check(detail["title"] == "Read paper" && detail["description"] == "Find the method" &&
           detail["markdown"] == "## TO-DO\n- [ ] Read results\nCompare models\n", "read AnyBlock flat document");
     Check(api.GetCategoriesOfTasks()["data"][0]["name"] == "Research", "use category property schema");
+    Registry registry;
+    api.RegisterTools(registry);
+    auto result = registry.Execute("anytype_list_tasks", {{"status", "completed"}});
+    Check(result.at("tasks").at(0).at("done") == true, "completed tasks with discovered fields");
+    result = registry.Execute("anytype_filter_tasks", {{"project", "Research"}});
+    Check(result.at("tasks").at(0).at("done") == false, "filter current project");
+    result = registry.Execute("anytype_get_task", {{"id", "task1"}});
+    Check(result.at("tasks").at(0).at("content").get<std::string>().contains("Compare models"),
+          "read individual task document");
+    try {
+        api.ExportExchange("spaceabcdef.key", "Chat", "", "Text", "retry");
+        Check(false, "must reject read-only export");
+    } catch (const AnytypeError &error) {
+        Check(error.Status() == 403, "read-only grant");
+    }
     fake.invalidPagination = true;
     try {
         api.GetTasks(true);

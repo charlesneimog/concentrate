@@ -92,7 +92,8 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 });
 
 function sendToServer(data) {
-  if (!data || !data.app_id || !data.title) return;
+  if (!data || !data.app_id) return;
+  data = { ...data, title: data.title || "" };
   fetch(serverUrl, {
     method: "POST",
     headers: {
@@ -101,8 +102,24 @@ function sendToServer(data) {
     body: JSON.stringify(data),
   })
     .then((response) => response.json())
-    .then((data) => {
-      console.log("Success:", data);
+    .then(async (result) => {
+      if (!result.check_site || !data.focus) return;
+      // Wait for the compositor to attach the domain to the focused window.
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      const response = await fetch(serverUrl, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ...data, check_site: true }),
+      });
+      if (!(await response.json()).restricted) return;
+      const tabs = await chrome.tabs.query({ currentWindow: true });
+      const active = tabs.find((tab) => tab.active);
+      if (!active || cleanUrl(active.url) !== data.app_id) return;
+      const dashboard = `http://localhost:${PORT}/`;
+      const existing = tabs.find((tab) => tab.url === dashboard);
+      // Leave the restricted tab and any unsaved content intact.
+      if (existing) await chrome.tabs.update(existing.id, { active: true });
+      else await chrome.tabs.create({ url: dashboard, windowId: active.windowId });
     })
     .catch((error) => {
       console.error("Error:", error);
@@ -133,7 +150,7 @@ chrome.tabs.onActivated.addListener(async ({ tabId }) => {
 });
 
 chrome.tabs.onUpdated.addListener(async (_tabId, changeInfo, tab) => {
-  if (!changeInfo.url) return;
+  if (!tab.active || !changeInfo.url) return;
   const appid = cleanUrl(changeInfo.url);
   if (appid === "null") return;
 

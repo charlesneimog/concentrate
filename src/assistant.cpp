@@ -1,0 +1,678 @@
+#include "assistant.hpp"
+#include "web.hpp"
+
+#include <algorithm>
+#include <cctype>
+#include <cstdlib>
+#include <filesystem>
+#include <spdlog/spdlog.h>
+
+using Json = nlohmann::json;
+using namespace std::chrono_literals;
+
+namespace {
+void Require(bool valid, const char *error) {
+    if (!valid) throw std::invalid_argument(error);
+}
+
+void Name(const std::string &name) {
+    Require(!name.empty() && name.size() <= 64 &&
+                name.find_first_not_of(
+                    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") ==
+                    name.npos,
+            "Use letters, digits, underscores or hyphens for names.");
+}
+
+std::string Text(const Json &data, const char *key, size_t limit) {
+    const auto text = data.at(key).get<std::string>();
+    Require(text.size() <= limit && !text.contains('\0'), "Invalid or oversized text.");
+    return text;
+}
+
+bool IsGGUF(const std::filesystem::path &path) {
+    auto extension = path.extension().string();
+    std::ranges::transform(extension, extension.begin(),
+                           [](unsigned char c) { return std::tolower(c); });
+    return extension == ".gguf";
+}
+
+std::string ModelPath(const Json &data, const char *key) {
+    auto path = Text(data, key, 4096);
+    Require(path.empty() || (std::filesystem::path(path).is_absolute() && IsGGUF(path)),
+            "Choose an absolute path to a local .gguf file.");
+    return path;
+}
+
+Json LocalModels() {
+    namespace fs = std::filesystem;
+    const auto *home = std::getenv("HOME");
+    if (!home || !*home) return Json::array();
+    const auto root = fs::path(home) / "Models";
+    std::error_code error;
+    auto models = Json::array();
+    fs::recursive_directory_iterator it(root, fs::directory_options::skip_permission_denied, error);
+    for (; it != fs::recursive_directory_iterator(); it.increment(error)) {
+        const auto &path = it->path();
+        if (IsGGUF(path) && it->is_regular_file(error))
+            models.push_back({{"path", path.string()}, {"name", path.lexically_relative(root).string()}});
+    }
+    std::sort(models.begin(), models.end(),
+              [](const Json &a, const Json &b) { return a.at("name") < b.at("name"); });
+    return models;
+}
+
+void Number(const Json &value, int low, int high) {
+    Require(value.is_number_integer() && value >= low && value <= high,
+            "Number outside the allowed range.");
+}
+
+void Only(const Json &data, const Json &allowed) {
+    Require(data.is_object(), "Expected settings.");
+    for (const auto &[key, value] : data.items())
+        Require(allowed.contains(key), "Unknown setting.");
+}
+
+struct ChatStream {
+    std::mutex mutex;
+    std::condition_variable changed;
+    std::string pending;
+    bool finished = false;
+
+    void Send(const Json &event) {
+        std::lock_guard lock(mutex);
+        pending += event.dump(-1, ' ', false, Json::error_handler_t::replace) + "\n";
+        finished = event.contains("done");
+        changed.notify_one();
+    }
+
+    bool Write(httplib::DataSink &sink) {
+        std::unique_lock lock(mutex);
+        changed.wait_for(lock, 2s, [&] { return finished || !pending.empty(); });
+        if (pending.empty() && finished) {
+            lock.unlock();
+            sink.done();
+            return true;
+        }
+        auto chunk = std::exchange(pending, {});
+        lock.unlock();
+        if (chunk.empty()) chunk = "{}\n";
+        return sink.write(chunk.data(), chunk.size());
+    }
+};
+}
+
+double Assistant::Now() {
+    return std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch())
+        .count();
+}
+
+Json Assistant::Defaults() {
+    Json agents = Json::object();
+    auto add = [&](const char *name, const std::string &prompt, Json tools) {
+        agents[name] = {{"name", name}, {"prompt", prompt}, {"tools", tools}, {"enabled", true}};
+    };
+    add("general", "Help with daily decisions. Use actual records for personal questions.",
+        {"activity", "history", "tasks", "actions"});
+    add("activity",
+        "Analyze focus, idle time and task alignment. Quantify observed intervals and gaps.",
+        {"activity", "history", "actions"});
+    add("anytype", "Summarize actual tasks and recorded deadlines. Highlight incomplete searches.",
+        {"tasks"});
+    add("strategy",
+        "Review professional objectives against earlier commitments. Propose a measurable next "
+        "milestone and a follow-up date.",
+        {"history", "activity", "tasks"});
+    add("research",
+        "Prefer primary sources and verify academic references. Distinguish snippets from full "
+        "text. Use the supplied public lookup result.",
+        {"research"});
+    add("daily_plan",
+        "Review yesterday's commitments. Select up to three priorities for today and a concrete "
+        "evening check-in.",
+        {"activity", "tasks", "history", "actions"});
+    add("focus_check",
+        "Evaluate alignment with current work using evidence across applications. Consider "
+        "intentional breaks, research and uncertainty. Suggest short, specific rules only for "
+        "recurring distractions.",
+        {"activity", "tasks", "actions"});
+    add("weekly_review",
+        "Compare this week's activity with goals and completed tasks. Identify progress, blockers "
+        "and a concrete adjustment for next week.",
+        {"activity", "tasks", "history", "actions"});
+    return {{"agents", agents},
+            {"model",
+             {{"path", ""},
+              {"context", 16384},
+              {"threads", 4},
+              {"gpu_layers", 0},
+              {"temperature", .7},
+              {"top_p", .95},
+              {"top_k", 40},
+              {"unload_minutes", 5},
+              {"provider", "duckduckgo"}}},
+            {"permissions",
+             {{"mode", "suggest"},
+              {"paused", false},
+              {"close", false},
+              {"allow", Json::array()},
+              {"protected", Json::array()},
+              {"objectives", ""},
+              {"cooldown", 15},
+              {"max_minutes", 60}}}};
+}
+
+ModelOptions Assistant::Options(const Json &config) {
+    const auto &m = config.at("model");
+    Number(m.at("context"), 2048, 131072);
+    Number(m.at("threads"), 1, 128);
+    Number(m.at("gpu_layers"), -1, 1024);
+    Number(m.at("top_k"), 0, 1000);
+    Number(m.at("unload_minutes"), 0, 1440);
+    Require(m.at("temperature").is_number() && m.at("temperature") >= 0 &&
+                m.at("temperature") <= 2 && m.at("top_p").is_number() && m.at("top_p") > 0 &&
+                m.at("top_p") <= 1,
+            "Invalid sampling settings.");
+    const auto provider = m.at("provider");
+    Require(provider == "brave" || provider == "google" || provider == "duckduckgo",
+            "Unknown provider.");
+    auto path = ModelPath(m, "path");
+    return {path,       m["context"], m["threads"], m["gpu_layers"], m["temperature"],
+            m["top_p"], m["top_k"]};
+}
+
+Assistant::Assistant(SQLite &db, Anytype &anytype, std::function<void()> wake, Loader load)
+    : m_Db(db), m_Anytype(anytype), m_Wake(std::move(wake)), m_Load(std::move(load)),
+      m_Config(db.AssistantValue("config")), m_Schedules(db.AssistantValue("schedules")),
+      m_Rules(db.AssistantValue("rules")) {
+    if (m_Config.is_null()) m_Config = Defaults();
+    if (m_Rules.is_null()) m_Rules = Json::array();
+    if (m_Schedules.is_null()) {
+        m_Schedules["focus_check"] = {
+            {"name", "focus_check"},
+            {"agent", "focus_check"},
+            {"enabled", true},
+            {"kind", "interval"},
+            {"minutes", 15},
+            {"weekdays", "12345"},
+            {"start", 9},
+            {"end", 18},
+            {"at", "09:00"},
+            {"objective", "Check current focus against tasks and professional priorities."},
+            {"last", 0}};
+    }
+    for (auto &[name, schedule] : m_Schedules.items())
+        Schedule(name, true);
+    m_Db.SaveAssistantValue("schedules", m_Schedules);
+    m_Worker = std::jthread([this](std::stop_token stop) { Run(stop); });
+}
+
+Assistant::~Assistant() {
+    Stop();
+}
+
+void Assistant::Stop() {
+    {
+        std::lock_guard lock(m_Mutex);
+        if (m_Stopped) return;
+        m_Stopped = true;
+        m_Cancelled = true;
+        for (auto &job : m_Queue)
+            if (job.send) job.send({{"error", "Stopping"}, {"done", false}});
+        m_Queue.clear();
+    }
+    m_Worker.request_stop();
+    m_Changed.notify_all();
+    if (m_Worker.joinable()) m_Worker.join();
+}
+
+void Assistant::Cancel(const std::string &key) {
+    if (m_Active == key) m_Cancelled = true;
+    for (auto &job : m_Queue)
+        if (job.key == key) job.cancelled = true;
+    m_Changed.notify_all();
+}
+
+void Assistant::CheckCancelled() const {
+    if (m_Cancelled) throw std::runtime_error("Cancelled");
+}
+
+void Assistant::Status(const std::string &status) {
+    std::lock_guard lock(m_Mutex);
+    m_Status = status;
+}
+
+Json Assistant::Current() {
+    std::lock_guard lock(m_Mutex);
+    return m_Current;
+}
+
+void Assistant::Load(const Json &config) {
+    CheckCancelled();
+    const auto options = Options(config);
+    if (options.path.empty()) throw std::invalid_argument("Choose a GGUF file in Model Settings.");
+    if (m_Model && options == m_Options) return;
+    Status("Loading model");
+    m_Model = {};
+    {
+        std::lock_guard lock(m_Mutex);
+        m_Loaded = false;
+    }
+    m_Options = options;
+    m_Model = m_Load(options, m_Cancelled);
+    std::lock_guard lock(m_Mutex);
+    m_Loaded = true;
+}
+
+void Assistant::Configure(const std::string &action, const Json &body) {
+    auto next = m_Config;
+    if (action == "agent") {
+        const auto name = Text(body, "name", 64);
+        Name(name);
+        Only(body, Defaults()["agents"]["general"]);
+        Require(!Secrets::Sensitive(Text(body, "prompt", 8192)),
+                "Keep credentials out of agent prompts.");
+        Require(body.at("enabled").is_boolean() && body.at("tools").is_array(), "Invalid agent.");
+        for (const auto &scope : body.at("tools"))
+            Require(scope == "activity" || scope == "history" || scope == "tasks" ||
+                        scope == "actions" || (scope == "research" && body.at("tools").size() == 1),
+                    "Research requires a separate agent.");
+        next["agents"][name] = body;
+    } else if (action == "schedule") {
+        const auto name = Text(body, "name", 64);
+        Name(name);
+        Only(body, m_Schedules.at("focus_check"));
+        ValidateSchedule(body);
+        Require(m_Config.at("agents").contains(Text(body, "agent", 64)), "Unknown agent.");
+        Text(body, "objective", 2048);
+        auto item = body;
+        item["last"] = m_Schedules.value(name, Json::object()).value("last", 0.0);
+        item["next"] = 0;
+        m_Schedules[name] = item;
+        Schedule(name, false);
+        m_Db.SaveAssistantValue("schedules", m_Schedules, {{"action", "schedule"}, {"name", name}});
+        Cancel("schedule/" + name);
+        return;
+    } else {
+        Only(body, next.at(action));
+        next[action].update(body);
+        if (action == "model") {
+            Options(next);
+            m_Unload = true;
+        } else {
+            const auto &p = next.at("permissions");
+            const auto &mode = p.at("mode");
+            Require(
+                (mode == "observe" || mode == "suggest" || mode == "assist" || mode == "enforce") &&
+                    p.at("paused").is_boolean() && p.at("close").is_boolean(),
+                "Invalid permissions.");
+            Number(p.at("cooldown"), 1, 1440);
+            Number(p.at("max_minutes"), 1, 240);
+            Require(!Secrets::Sensitive(Text(p, "objectives", 4096)),
+                    "Keep credentials out of professional objectives.");
+            for (const char *field : {"allow", "protected"}) {
+                const auto &list = p.at(field);
+                Require(list.is_array() && list.size() <= 256, "Invalid permission list.");
+                for (const auto &entry : list)
+                    Require(entry.is_string() && !entry.get_ref<const std::string &>().empty() &&
+                                entry.get_ref<const std::string &>().size() <= 300,
+                            "Invalid target.");
+            }
+        }
+    }
+    Json audit = {{"action", action}, {"name", body.value("name", "")}};
+    if (action == "permissions") {
+        for (const char *key : {"mode", "paused", "close", "max_minutes", "allow", "protected"})
+            audit[key] = next.at("permissions").at(key);
+    }
+    m_Db.SaveAssistantValue("config", next, audit);
+    m_Config = std::move(next);
+    if (action == "permissions") {
+        m_Notice.clear();
+        if (m_Active.starts_with("schedule/")) m_Cancelled = true;
+        if (m_Config["permissions"]["paused"] == true) {
+            for (auto &job : m_Queue)
+                if (job.scheduled) job.cancelled = true;
+        }
+    }
+    m_Wake();
+}
+
+Json Assistant::Request(const std::string &action, const Json &body) {
+    Require(body.is_object(), "Expected a JSON object.");
+    if (action == "models") return LocalModels();
+    const auto id = body.value("id", std::int64_t{});
+    const int offset = std::clamp(body.value("offset", 0), 0, 10000000);
+    if (action == "space") return m_Anytype.GetSpaceID();
+    if (action == "history")
+        return m_Db.Conversations(body.contains("query") ? Text(body, "query", 200) : "", 20,
+                                  offset, id);
+    if (action == "export") {
+        const auto space = Text(body, "space", 512);
+        const auto exchange =
+            m_Db.ExportExchange(id, space, body.at("through").get<std::int64_t>());
+        if (exchange.is_null()) return {{"done", true}};
+        const auto object =
+            m_Anytype.ExportExchange(space, exchange.at("title"), exchange.at("object"),
+                                     exchange.at("markdown"), exchange.at("replay"));
+        m_Db.MarkExported(id, space, exchange.at("message"), object);
+        return {{"done", false}};
+    }
+    if (action == "messages") return m_Db.Messages(id, 30, offset, true);
+    if (action == "evaluations") return m_Db.Evaluations(20, offset);
+    if (action == "audit") return m_Db.AssistantAudit(offset);
+    if (action == "feedback") {
+        m_Db.EvaluationFeedback(id, Text(body, "feedback", 1024));
+        return true;
+    }
+    if (action == "credential") {
+        const auto service = body.at("provider").get<std::string>();
+        Require(service == "brave" || service == "scholar", "Unknown research credential.");
+        if (body.contains("key")) {
+            auto key = Text(body, "key", 256);
+            Require(key.empty() ||
+                        (key.size() >= 8 &&
+                         key.find_first_not_of(
+                             "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") ==
+                             key.npos),
+                    "Invalid key.");
+            Require(Secrets::SetResearchKey(service.c_str(), key),
+                    "Unlock your desktop keyring and try again.");
+        }
+        return {{"configured", !Secrets::ResearchKey(service.c_str()).empty()}};
+    }
+    if (action == "rule") return Apply(body.at("action"), body, true);
+    std::lock_guard lock(m_Mutex);
+    Require(!m_Stopped, "Stopping.");
+    if (action == "config") return m_Config;
+    if (action == "rules") return m_Rules;
+    if (action == "status")
+        return {{"status", m_Status},       {"active", m_Active},
+                {"loaded", m_Loaded},       {"queued", m_Queue.size()},
+                {"schedules", m_Schedules}, {"paused", m_Config["permissions"]["paused"]}};
+    if (action == "new") {
+        const auto name = Text(body, "agent", 64);
+        auto agent = m_Config.at("agents").at(name);
+        const auto path = body.contains("model") ? ModelPath(body, "model")
+                                                 : m_Config["model"]["path"].get<std::string>();
+        return {{"id", m_Db.CreateConversation(Text(body, "title", 200), path, agent)}};
+    }
+    if (action == "rename" || action == "delete") {
+        const auto key = "chat/" + std::to_string(id);
+        Require(key != m_Active &&
+                    !std::ranges::any_of(m_Queue, [&](auto &job) { return job.key == key; }),
+                "Conversation is busy.");
+        m_Db.EditConversation(id, action == "rename" ? Text(body, "title", 200) : "",
+                              action == "delete");
+    } else if (action == "model" || action == "permissions" || action == "agent" ||
+               action == "schedule") {
+        Configure(action, body);
+    } else if (action == "run") {
+        QueueSchedule(Text(body, "name", 64));
+    } else if (action == "load") {
+        Require(m_Active != "load" && m_Queue.empty(), "Inference queue busy.");
+        m_Queue.push_front({"load", {}, {}});
+    } else if (action == "unload") {
+        m_Unload = true;
+        m_Cancelled = true;
+    } else if (action == "cancel") {
+        Cancel(Text(body, "key", 128));
+    } else
+        throw std::invalid_argument("Unknown assistant operation.");
+    m_Changed.notify_one();
+    return true;
+}
+
+void Assistant::Stream(const Json &body, httplib::Response &response) {
+    const auto id = body.at("id").get<std::int64_t>();
+    auto prompt = Text(body, "prompt", 24000);
+    Require(id > 0 && !prompt.empty(), "Enter a message.");
+    Require(!Secrets::Sensitive(prompt) && !Secrets::Sensitive(body.value("system", "")),
+            "Keep credentials out of chat. Use the keyring fields instead.");
+    auto key = "chat/" + std::to_string(id);
+    auto stream = std::make_shared<ChatStream>();
+    std::lock_guard lock(m_Mutex);
+    Require(!m_Stopped && m_Streams < 3 && m_Active != key &&
+                !std::ranges::any_of(
+                    m_Queue, [&](auto &job) { return job.key == key; }),
+            "Chat busy.");
+    const auto rows = m_Db.Conversations("", 1, 0, id);
+    Require(!rows.empty(), "Conversation not found.");
+    auto turn = body;
+    if (body.contains("model"))
+        ModelPath(body, "model");
+    else if (rows[0]["model"] != "")
+        turn["model"] = rows[0]["model"];
+    const auto &agent = m_Config.at("agents").at(Text(body, "agent", 64));
+    Require(agent.at("enabled") == true, "Enable this agent first.");
+    if (body.contains("system")) Text(body, "system", 4096);
+    ++m_Streams;
+    response.set_chunked_content_provider(
+        "application/x-ndjson",
+        [stream](size_t, httplib::DataSink &sink) { return stream->Write(sink); },
+        [this, key](bool success) {
+            std::lock_guard lock(m_Mutex);
+            --m_Streams;
+            if (!success) Cancel(key);
+        });
+    auto next = std::ranges::find_if(m_Queue, [](auto &job) { return job.scheduled; });
+    m_Queue.insert(next, Job{key, std::move(turn), [stream](const Json &event) { stream->Send(event); }});
+    m_Changed.notify_one();
+}
+
+void Assistant::Run(std::stop_token stop) {
+    std::unique_lock lock(m_Mutex);
+    const auto canRun = [&](const Json &schedule) {
+        return m_Current.value("status", "") == "active" &&
+               m_Config["permissions"]["paused"] == false && m_Config["model"]["path"] != "" &&
+               m_Config["agents"].at(schedule.at("agent").get<std::string>())["enabled"] == true;
+    };
+    auto unloadAt = Clock::time_point::max();
+    while (!stop.stop_requested() && !m_Stopped) {
+        try {
+            const auto now = Clock::now();
+            if (m_Unload || now >= unloadAt) {
+                m_Unload = false;
+                m_Loaded = false;
+                unloadAt = Clock::time_point::max();
+                lock.unlock();
+                m_Model = {};
+                lock.lock();
+                if (m_Stopped) break;
+            }
+            auto deadline = unloadAt;
+            for (auto &[name, schedule] : m_Schedules.items()) {
+                if (schedule["enabled"] != true) continue;
+                const bool interval = schedule["kind"] == "interval";
+                auto due = interval
+                               ? m_Deadlines.at(name)
+                               : now + std::chrono::seconds(schedule["next"].get<std::time_t>() -
+                                                            std::time(nullptr));
+                if (now >= due && interval && !WorkingHours(schedule)) {
+                    Schedule(name, false);
+                    m_Db.SaveAssistantValue("schedules", m_Schedules);
+                    due = m_Deadlines.at(name);
+                }
+                if (now < due) {
+                    deadline = std::min(deadline, interval ? due : std::min(due, now + 1min));
+                    continue;
+                }
+
+                // Keep the saved deadline until the job finishes. Settings changes and the
+                // first active observation wake the worker if it cannot run yet.
+                if (!canRun(schedule)) continue;
+                const auto key = "schedule/" + name;
+                if (!std::ranges::any_of(m_Queue, [&](auto &job) { return job.key == key; })) {
+                    QueueSchedule(name);
+                    m_Queue.back().body["automatic"] = true;
+                }
+            }
+            if (m_Queue.empty()) {
+                m_Changed.wait_until(lock, deadline);
+                continue;
+            }
+            auto job = std::move(m_Queue.front());
+            m_Queue.pop_front();
+            const bool automatic = job.scheduled && job.body.value("automatic", false);
+            if (automatic && !job.cancelled && !canRun(job.body)) continue;
+            m_Active = job.key;
+            m_Status = job.scheduled ? "Evaluating schedule" : "Preparing";
+            m_Cancelled = job.cancelled;
+            const auto config = m_Config;
+            lock.unlock();
+            std::string error;
+            try {
+                if (job.scheduled)
+                    Evaluate(job, config);
+                else if (job.key == "load")
+                    Load(config);
+                else
+                    ChatTurn(job, config);
+            } catch (const std::exception &ex) {
+                error = m_Cancelled ? "Cancelled" : ex.what();
+                if (job.send) job.send({{"error", error}});
+            }
+            lock.lock();
+            m_Active.clear();
+            m_Status = error.empty() ? "Idle" : "Idle · " + error;
+            if (job.send) job.send({{"done", error.empty()}});
+            if (m_Cancelled) m_Unload = true;
+            if (m_Loaded)
+                unloadAt = Clock::now() +
+                           std::chrono::minutes(config["model"]["unload_minutes"].get<int>());
+            if (job.scheduled && (!m_Stopped || error.empty())) {
+                const auto name = job.body.at("name").get<std::string>();
+                auto &schedule = m_Schedules.at(name);
+                schedule["last"] = Now();
+                if (schedule["next"] <= schedule["last"] ||
+                    (automatic && schedule["next"] == job.body["next"]))
+                    Schedule(name, false);
+                m_Db.SaveAssistantValue("schedules", m_Schedules);
+            }
+        } catch (const std::exception &error) {
+            if (!lock.owns_lock()) lock.lock();
+            spdlog::warn("Assistant worker: {}", error.what());
+            m_Status = "Assistant error";
+            m_Changed.wait_for(lock, 5s);
+        }
+    }
+}
+
+void Assistant::ChatTurn(const Job &job, const Json &config) {
+    CheckCancelled();
+    const auto &body = job.body;
+    auto agent = config.at("agents").at(body.at("agent").get<std::string>());
+    Require(agent["enabled"] == true, "Agent disabled.");
+    agent["system"] = body.value("system", "");
+    auto configForTurn = config;
+    if (body.contains("model")) configForTurn["model"]["path"] = body.at("model");
+    if (body.contains("context")) configForTurn["model"]["context"] = body.at("context");
+    const auto options = Options(configForTurn);
+    const auto id = body.at("id").get<std::int64_t>();
+    const auto prompt = body.at("prompt").get<std::string>();
+    Json history = Json::array(), tools = Json::array(), initial;
+    const auto has = [&](const char *scope) {
+        return std::ranges::find(agent["tools"], scope) != agent["tools"].end();
+    };
+    const bool research = has("research");
+    Json meta = {{"model", options.path},
+                 {"context", options.context},
+                 {"agent", agent},
+                 {"started", Now()}};
+    std::string answer;
+    std::vector<std::string> warnings;
+    try {
+        auto registry = LocalTools(agent);
+        if (research) {
+            WebOptions web;
+            web.provider = config["model"]["provider"];
+            web.braveKey = Secrets::ResearchKey("brave");
+            web.scholarKey = Secrets::ResearchKey("scholar");
+            Require((web.provider != "brave" || !web.braveKey.empty()) &&
+                        (web.provider != "google" || !web.scholarKey.empty()),
+                    "Save the selected provider key in Model Settings.");
+            Web::InternetTools(registry, web);
+            auto query = Text(body, "lookup", 512);
+            Require(!query.empty() && !Secrets::Sensitive(query),
+                    "Enter a public lookup without credentials.");
+            Require((web.braveKey.empty() || !query.contains(web.braveKey)) &&
+                        (web.scholarKey.empty() || !query.contains(web.scholarKey)),
+                    "Private credential in query.");
+            const auto tool = body.value("source", "web_search");
+            Require(registry.Find(tool), "Unknown research source.");
+            initial = {{"name", tool},
+                       {"arguments",
+                        {{tool == "web_fetch"        ? "url"
+                          : tool == "wikipedia_read" ? "title"
+                                                     : "query",
+                          query}}}};
+        } else {
+            auto rows = m_Db.Messages(id, 40, 0, false);
+            if (body.value("regenerate", false) && rows.size() >= 2 &&
+                rows[rows.size() - 2]["content"] == prompt)
+                rows.erase(rows.end() - 2, rows.end());
+            size_t budget = options.context;
+            for (int i = static_cast<int>(rows.size()) - 2; i >= 0; i -= 2) {
+                const auto &user = rows[i], &reply = rows[i + 1];
+                if (reply["metadata"].contains("error")) continue;
+                const size_t bytes = user["content"].get_ref<const std::string &>().size() +
+                                     reply["content"].get_ref<const std::string &>().size();
+                if (bytes > budget) break;
+                budget -= bytes;
+                for (auto *row : {&reply, &user})
+                    history.insert(history.begin(), Json{{"role", row->at("role")},
+                                                         {"content", row->at("content")}});
+            }
+            if (has("tasks")) {
+                try {
+                    m_Anytype.RegisterTools(registry, [this] { CheckCancelled(); });
+                } catch (const std::exception &) {
+                    warnings.emplace_back("Anytype unavailable. Pair and select a space in Tasks.");
+                }
+            }
+        }
+        meta["warnings"] = warnings;
+        auto session =
+            AgentRuntime::MakeSession(agent, options.context, std::move(registry), warnings);
+        session.system += "\n" + agent["system"].get<std::string>();
+        if (has("activity") || has("history"))
+            session.system += "\nProfessional objectives:\n" +
+                              config["permissions"]["objectives"].get<std::string>();
+        // The only permitted external request is the separate public lookup entered in this turn.
+        bool used = false;
+        auto approve = [&](const std::string &name, const Json &args) {
+            if (used || !research || name != initial.at("name").get<std::string>() ||
+                args != initial.at("arguments"))
+                return false;
+            used = true;
+            return true;
+        };
+        Load(configForTurn);
+        Status("Generating");
+        AgentRuntime::RunTurn(
+            history, prompt, m_Model, session,
+            [&](const auto &delta) {
+                CheckCancelled();
+                answer += delta;
+                job.send({{"delta", delta}});
+            },
+            [&](Json event) {
+                CheckCancelled();
+                if (event.contains("result")) {
+                    event["at"] = Now();
+                    tools.push_back(event);
+                    event.erase("result");
+                    Status("Generating");
+                } else if (event.contains("tool"))
+                    Status("Executing " + event.at("tool").get<std::string>());
+                job.send({{"activity", event}});
+            },
+            approve, initial);
+        CheckCancelled();
+        answer = history.back().at("content").get<std::string>();
+    } catch (const std::exception &error) {
+        meta["error"] = m_Cancelled ? "Cancelled" : error.what();
+        m_Db.SaveTurn(id, prompt, answer, meta, tools);
+        throw;
+    }
+    m_Db.SaveTurn(id, prompt, answer, meta, tools);
+}

@@ -51,10 +51,12 @@ bool Concentrate::InitServer() {
     m_Server.set_payload_max_length(64 * 1024);
     m_Server.set_read_timeout(5, 0);
     m_Server.set_write_timeout(5, 0);
-    m_Server.set_default_headers({{"Cross-Origin-Opener-Policy", "same-origin"},
+    m_Server.set_default_headers({{"Content-Security-Policy", "script-src 'self'; connect-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'"},
+                                  {"X-Content-Type-Options", "nosniff"},
+                                  {"Cross-Origin-Opener-Policy", "same-origin"},
                                   {"Cross-Origin-Embedder-Policy", "require-corp"}});
     // cpp-httplib keeps the provider on its request worker. Leave two workers for regular API use.
-    m_Server.new_task_queue = [] { return new httplib::ThreadPool(2 + LiveUpdates::kMaxStreams, 32); };
+    m_Server.new_task_queue = [] { return new httplib::ThreadPool(4 + LiveUpdates::kMaxStreams, 8, 32); };
     m_Server.set_pre_routing_handler([local = "localhost:" + std::to_string(m_Port),
                                      loopback = "127.0.0.1:" + std::to_string(m_Port),
                                      port = m_Port](const auto &req, auto &res) {
@@ -87,6 +89,7 @@ bool Concentrate::InitServer() {
     asset("/favicon.svg", "favicon.svg", "image/svg+xml");
     asset("/style.css", "style.css", "text/css");
     asset("/app.js", "app.js", "application/javascript");
+    asset("/markdown.js", "markdown.js", "application/javascript");
     asset("/main.js", "main.js", "application/javascript");
     for (const auto *dir : {"api", "core", "modules", "utils", "views"}) {
         std::error_code error;
@@ -97,6 +100,19 @@ bool Concentrate::InitServer() {
             }
         }
     }
+
+    m_Server.Post(R"(/api/v1/ai/([a-z_]+))", Api([this](const httplib::Request &req, auto &res) {
+        res.set_header("Cache-Control", "no-store");
+        if (req.get_header_value("Content-Type") != "application/json" ||
+            req.get_header_value("Host").empty()) {
+            Reply(res, {{"error", "Local JSON requests only."}}, 403);
+            return;
+        }
+        const auto action = req.matches[1].str();
+        const auto data = Json::parse(req.body);
+        if (action == "chat") m_Assistant->Stream(data, res);
+        else Reply(res, m_Assistant->Request(action, data));
+    }));
 
     m_Server.Get("/api/v1/stream", [this](const auto &, auto &res) { m_Live.Connect(res); });
     m_Server.Get("/api/v1/live", [this](const auto &, auto &res) { m_Live.Snapshot(res); });
@@ -367,6 +383,11 @@ bool Concentrate::InitServer() {
         const auto title = body.at("title").get<std::string>();
         const auto app = body.at("app_id").get<std::string>();
         const bool focus = body.at("focus").get<bool>();
+        if (body.value("check_site", false)) {
+            Reply(res, {{"restricted", m_Mode.load() == MonitoringMode::On &&
+                                       m_Assistant->WebsiteRule(app, true)}});
+            return;
+        }
         if (title.size() > 1024 || app.empty() || app.size() > 512)
             throw std::invalid_argument("Invalid activity context.");
         {
@@ -383,7 +404,8 @@ bool Concentrate::InitServer() {
         // Bind the source to the physical window when the scheduler reads the compositor.
         m_FocusDirty.store(true);
         InputChanged();
-        Reply(res, {{"status", "ok"}, {"project_name", title}});
+        Reply(res, {{"status", "ok"}, {"project_name", title},
+                    {"check_site", focus && app != "Neovim" && m_Assistant->WebsiteRule(app, false)}});
     }));
 
     if (!m_Server.bind_to_port("127.0.0.1", static_cast<int>(m_Port))) return false;

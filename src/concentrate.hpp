@@ -12,6 +12,7 @@
 #include <spdlog/spdlog.h>
 
 #include "adaptive.hpp"
+#include "assistant.hpp"
 #include "anytype.hpp"
 #include "hydration.hpp"
 #include "idle.hpp"
@@ -82,6 +83,7 @@ class Concentrate {
     std::uint64_t m_BehaviorGeneration = 0;
     std::atomic<bool> m_BehaviorConfigChanged{false};
 
+    std::unique_ptr<Assistant> m_Assistant;
     LiveUpdates m_Live;
     httplib::Server m_Server;
     std::thread m_ServerThread;

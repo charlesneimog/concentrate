@@ -50,6 +50,7 @@ class DecisionEngine {
                                        const TemporalPrediction &prediction, bool finishedDeepWork) const;
     void Delivered(const Intervention &intervention);
     void Feedback(const FeedbackRecord &feedback);
+    bool Postponed(const std::string &key, double now) const;
     ActivityFeedback ActivityRule(const std::string &key) const;
 
   private:

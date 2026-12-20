@@ -61,16 +61,20 @@ ActivityFeedback DecisionEngine::ActivityRule(const std::string &key) const {
     return it == m_ActivityRules.end() ? ActivityFeedback::None : it->second;
 }
 
+bool DecisionEngine::Postponed(const std::string &key, double now) const {
+    const auto intentional = m_IntentionalUntil.find(key);
+    return now < m_SnoozedUntil ||
+           (intentional != m_IntentionalUntil.end() && intentional->second > now);
+}
+
 std::optional<Intervention> DecisionEngine::Decide(
     double now, ActivityStatus status, BehaviorState state, double stateSeconds,
     const ActivityContext &activity, const BehaviorFeatures &features,
     const BehaviorBaselines &baselines, const TemporalPrediction &prediction,
     bool finishedDeepWork) const {
     if (!m_Config.enabled || state == BehaviorState::DEEP_WORK || activity.ignored ||
-        now < m_SnoozedUntil || (status != ActivityStatus::Active && status != ActivityStatus::Break))
+        Postponed(activity.feedbackKey, now) || (status != ActivityStatus::Active && status != ActivityStatus::Break))
         return std::nullopt;
-    const auto intentional = m_IntentionalUntil.find(activity.feedbackKey);
-    if (intentional != m_IntentionalUntil.end() && intentional->second > now) return std::nullopt;
     const auto inLast = [&](double seconds) {
         return std::ranges::count_if(m_Delivered, [&](double at) { return at > now - seconds; });
     };

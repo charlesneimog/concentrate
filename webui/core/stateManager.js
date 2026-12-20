@@ -71,6 +71,7 @@ export class StateManager {
     // ==================== VIEW MANAGEMENT ====================
     setView(view) {
         this.currentView = view;
+        this._assistant.setView(view);
         if (view !== "behavior") this._behavior.hide();
 
         const tasksView = document.getElementById("view-tasks");
@@ -88,15 +89,15 @@ export class StateManager {
 
         if (tasksAside) {
             tasksAside.classList.toggle("lg:flex", view === "tasks");
-            tasksAside.classList.toggle("hidden", view !== "tasks");
         }
         if (historyAside) {
             historyAside.classList.toggle("lg:flex", view === "history");
-            historyAside.classList.toggle("hidden", view !== "history");
         }
 
         document.querySelectorAll(".nav-link[data-view]").forEach((link) => {
             const isActive = link.dataset.view === view;
+            if (isActive) link.setAttribute("aria-current", "page");
+            else link.removeAttribute("aria-current");
 
             link.classList.remove(
                 "bg-primary/10",
@@ -140,7 +141,9 @@ export class StateManager {
             }
         });
 
-        if (view === "tasks") {
+        if (view === "assistant") {
+            this.refreshStatsOnly();
+        } else if (view === "tasks") {
             if (!this.tasksLoaded) this.refreshAll();
             else this.refreshStatsOnly();
         } else if (view === "behavior") {
@@ -154,9 +157,10 @@ export class StateManager {
         }
 
         let pageTitle = "Focus Dashboard";
-        if (view === "tasks") pageTitle = "Focus Dashboard - Tasks";
+        if (view === "tasks") pageTitle = "Concentrate · Focus & Chat";
         else if (view === "pomodoro") pageTitle = "Focus Dashboard - Pomodoro";
         else if (view === "behavior") pageTitle = "Focus Dashboard - Behavior";
+        else if (view === "assistant") pageTitle = "Concentrate · AI Chat";
         else if (view === "history") pageTitle = "Focus Dashboard - History";
 
         document.title = pageTitle;
@@ -168,18 +172,21 @@ export class StateManager {
 
     // ==================== CORE REFRESH ====================
     async refreshStatsOnly() {
-        if (document.hidden || this.currentView !== "tasks") return;
+        if (document.hidden) return;
         if (this.statsPending) return this.statsPending;
 
         this.statsPending = API.loadDashboard().then((data) => {
-            if (!data || this.currentView !== "tasks" || document.hidden) return;
-            return Promise.allSettled([
-                this.updateDailyFocus(data.focus),
+            if (!data || document.hidden) return;
+            const updates = [
                 this.updateHydrationSummary(data.hydration),
                 this.updateMonitoringSummary(data.monitoring),
-                this.updateDailyActivities(data.recurring, data.daily),
-                this.updateTasksCategories(data.categories),
-            ]);
+            ];
+            if (this.currentView === "tasks") {
+                updates.push(this.updateDailyFocus(data.focus),
+                    this.updateDailyActivities(data.recurring, data.daily),
+                    this.updateTasksCategories(data.categories));
+            }
+            return Promise.allSettled(updates);
         }).catch(console.error).finally(() => { this.statsPending = null; });
         return this.statsPending;
     }
@@ -525,6 +532,7 @@ export class StateManager {
                 event.preventDefault();
                 const view = link.dataset.view || "tasks";
                 this.setView(view);
+                if (view === "assistant") this._assistant.showChat();
             });
         });
 
@@ -714,7 +722,7 @@ export class StateManager {
         if (old?.task_error !== snapshot.task_error) this.updateAnytypeWarning();
         if (old?.task_version !== snapshot.task_version) this.refreshTaskDetail().catch(console.error);
         if (old?.data_version !== snapshot.data_version && !this.statsTimer &&
-            this.currentView === "tasks" && !this.tasksPending) {
+            (this.currentView === "tasks" || this.currentView === "assistant") && !this.tasksPending) {
             // Coalesce bursts of short activity intervals before refreshing the historical totals.
             this.statsTimer = setTimeout(() => {
                 this.statsTimer = null;
@@ -757,7 +765,7 @@ export class StateManager {
         this.setupTokenInput(document.getElementById("emailAppTitles"));
 
         this.initHistoryFilters();
-        this.setView("tasks");
+        this.setView(this.currentView);
         this.startLiveUpdates();
     }
 }

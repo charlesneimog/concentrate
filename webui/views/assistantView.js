@@ -1,0 +1,724 @@
+import { assistantRequest as request } from "../api/client.js";
+import { escapeHtml } from "../utils/helpers.js";
+
+const sections = ["Agents", "Schedules", "AI Evaluations",
+    "Focus Rules", "Model Settings", "AI Permissions"];
+const element = (name) => document.getElementById("ai-" + name);
+const date = (at) => at ? new Date(at * 1000).toLocaleString() : "—";
+const escape = (value) => escapeHtml(String(value ?? ""));
+const pretty = (value) => escape(JSON.stringify(value, null, 2));
+
+function button(parent, title, action) {
+    const node = document.createElement("button");
+    node.type = "button";
+    node.textContent = title;
+    node.onclick = () => run(action);
+    parent.append(node);
+    return node;
+}
+
+async function run(action) {
+    element("error").hidden = true;
+    try {
+        await action();
+    } catch (error) {
+        element("error").textContent = error.message;
+        element("error").hidden = false;
+    }
+}
+
+function options(values, selected) {
+    return values.map((value) => `<option ${value === selected ? "selected" : ""} value="${escape(value)}">${escape(value)}</option>`).join("");
+}
+
+function input(label, name, value, type = "text") {
+    const field = type === "textarea"
+        ? `<textarea name="${name}" rows="4">${escape(value)}</textarea>`
+        : `<input name="${name}" type="${type}" value="${escape(value)}" ${type === "number" ? 'step="any"' : ""} autocomplete="off">`;
+    return `<label>${label}${field}</label>`;
+}
+
+function check(label, name, checked) {
+    return `<label><input type="checkbox" name="${name}" ${checked ? "checked" : ""}> ${label}</label>`;
+}
+
+function select(label, name, values, selected) {
+    return `<label>${label}<select name="${name}">${options(values, selected)}</select></label>`;
+}
+
+function form(parent, title, fields, submit, action) {
+    const node = document.createElement("form");
+    node.innerHTML = `<h3>${escape(title)}</h3>${fields}<div class="ai-row"><button class="primary">${submit}</button></div>`;
+    node.onsubmit = (event) => {
+        event.preventDefault();
+        const data = {};
+        for (const field of node.elements) {
+            if (!field.name) continue;
+            data[field.name] = field.type === "checkbox" ? field.checked :
+                field.type === "number" ? field.valueAsNumber : field.value;
+        }
+        run(async () => {
+            event.submitter.disabled = true;
+            try {
+                await action(data);
+                event.submitter.textContent = "Saved";
+                setTimeout(() => event.submitter.textContent = submit, 1500);
+            } finally {
+                event.submitter.disabled = false;
+            }
+        });
+    };
+    parent.append(node);
+    return node.lastElementChild;
+}
+
+function card(parent, content) {
+    const node = document.createElement("article");
+    node.className = "ai-card";
+    node.innerHTML = content + '<div class="ai-row"></div>';
+    parent.append(node);
+    return node.lastElementChild;
+}
+
+function copy(parent, text, label = "Copy") {
+    const node = button(parent, label, async () => {
+        await navigator.clipboard.writeText(text);
+        node.textContent = "Copied";
+        setTimeout(() => node.textContent = label, 1400);
+    });
+    return node;
+}
+
+// Keep untrusted Markdown local. Links require a click and images never load.
+const markdown = window.markdownit?.({ html: false, linkify: true });
+if (markdown) {
+    markdown.validateLink = (url) => /^https?:\/\//i.test(url);
+    markdown.renderer.rules.image = (tokens, i) => markdown.utils.escapeHtml(tokens[i].content);
+}
+
+function renderReply(node, text) {
+    if (!markdown) {
+        node.textContent = text;
+        return;
+    }
+    const template = document.createElement("template");
+    template.innerHTML = markdown.render(text);
+    const draft = template.content;
+    for (const link of draft.querySelectorAll("a")) {
+        link.target = "_blank";
+        link.rel = "noopener noreferrer";
+    }
+    for (const code of draft.querySelectorAll("pre > code")) {
+        const pre = code.parentNode;
+        pre.prepend(copy(pre, code.textContent, "Copy code"));
+    }
+    // A later delimiter can change an earlier block. Keep unchanged blocks in place.
+    let current = node.firstChild;
+    while (current && current.isEqualNode(draft.firstChild)) {
+        current = current.nextSibling;
+        draft.firstChild.remove();
+    }
+    while (current) {
+        const next = current.nextSibling;
+        current.remove();
+        current = next;
+    }
+    node.append(draft);
+}
+
+export class AssistantView {
+    constructor(setView) {
+        this.root = document.getElementById("view-assistant");
+        this.desktop = window.matchMedia("(min-width: 64rem)");
+        this.desktop.onchange = () => this.setView(this.view);
+        element("show-chat").onclick = () => this.showStats(false);
+        element("show-stats").onclick = () => this.showStats(true);
+        this.expand = () => setView("assistant");
+        element("expand").onclick = this.expand;
+        element("back").onclick = () => this.showChat();
+        element("history").onclick = () => run(() => this.open("Chat History"));
+        for (const menu of [element("manage"), element("options")]) {
+            document.addEventListener("click", (event) => {
+                if (!menu.contains(event.target)) menu.open = false;
+            });
+            menu.addEventListener("keydown", (event) => {
+                if (event.key !== "Escape") return;
+                menu.open = false;
+                menu.querySelector("summary").focus();
+            });
+        }
+        this.section = "AI Chat";
+        this.thread = element("thread");
+        this.panel = element("panel");
+        this.tabs = sections.map((name) => button(element("nav"), name, () => this.open(name)));
+        element("model").onchange = () => run(async () => {
+            const picker = element("model");
+            if (picker.value === "settings") {
+                picker.value = this.selectedModel;
+                return this.open("Model Settings");
+            }
+            this.chatModel = picker.value;
+            picker.title = this.selectedModel;
+            if (!this.id) await this.messages();
+            await this.refreshStatus();
+        });
+        element("agent").onchange = () => this.updateResearch();
+        element("new").onclick = () => run(() => this.conversation(null));
+        element("pause").onclick = () => run(async () => {
+            await request("permissions", { paused: !this.status.paused });
+            await this.refreshStatus();
+        });
+        element("compose").onsubmit = (event) => {
+            event.preventDefault();
+            run(() => this.send());
+        };
+        element("input").onkeydown = (event) => {
+            if (event.key === "Enter" && !event.shiftKey && !event.isComposing && !this.busy) {
+                event.preventDefault();
+                element("compose").requestSubmit();
+            }
+        };
+    }
+
+    showChat() {
+        if (this.section !== "AI Chat") run(() => this.open("AI Chat"));
+    }
+
+    showStats(stats) {
+        this.stats = stats;
+        element("show-stats").setAttribute("aria-pressed", String(stats));
+        element("show-chat").setAttribute("aria-pressed", String(!stats));
+        document.getElementById("session-stats").hidden = !stats;
+        element("dock").hidden = stats;
+        this.setView("tasks");
+    }
+
+    // The dashboard and expanded assistant share the same composer and live stream.
+    setView(view) {
+        this.view = view;
+        const docked = view === "tasks";
+        const visible = view === "assistant" || (docked && !(this.desktop.matches && this.stats));
+        this.root.classList.toggle("hidden", !visible);
+        clearInterval(this.timer);
+        if (!visible) return;
+        const container = element(docked ? (this.desktop.matches ? "dock" : "inline") : "full");
+        const scrollTop = this.thread.scrollTop;
+        if (this.root.parentNode !== container) container.append(this.root);
+        this.root.classList.toggle("ai-docked", docked);
+        element("expand").hidden = !docked;
+        this.thread.scrollTop = scrollTop;
+        const section = docked ? "AI Chat" : this.section;
+        if (!this.config || this.section !== section) run(() => this.open(section));
+        else run(() => this.refreshStatus());
+        this.timer = setInterval(() => this.refreshStatus().catch(() => {}), 3000);
+    }
+
+    async refreshStatus() {
+        const status = this.status = await request("status");
+        const next = Object.values(status.schedules).filter((item) => item.next).sort((a, b) => a.next - b.next)[0];
+        const nextTime = next && new Date(next.next * 1000).toLocaleString(undefined, {
+            weekday: "short", hour: "numeric", minute: "2-digit",
+        });
+        const nextLabel = next?.name === "focus_check" ? "focus check" : next?.name;
+        element("status").textContent = [status.status, status.loaded ? "Model loaded" : "",
+            status.paused ? "Automation paused" : !this.selectedModel ? "No model selected" :
+                !this.config.model.path ? "No default for automation" :
+                next ? `Next ${nextLabel} ${nextTime}` : ""].filter(Boolean).join(" · ");
+        element("pause").textContent = status.paused ? "Resume automation" : "Pause automation";
+        for (const node of this.panel.querySelectorAll("[data-schedule]")) {
+            const item = status.schedules[node.dataset.schedule];
+            if (item) node.textContent = `Last ${date(item.last)} · Next ${date(item.next)}`;
+        }
+    }
+
+    async open(section, offset = 0) {
+        this.section = section;
+        element("manage").open = element("options").open = false;
+        element("title").textContent = section;
+        element("back").hidden = section === "AI Chat";
+        element("history").hidden = section !== "AI Chat";
+        if (this.view === "tasks" && section !== "AI Chat") this.expand();
+        this.tabs.forEach((tab) => tab.setAttribute("aria-current", tab.textContent === section ? "page" : "false"));
+        element("chat").hidden = section !== "AI Chat";
+        this.panel.hidden = !element("chat").hidden;
+        this.panel.replaceChildren();
+        this.panel.scrollTop = 0;
+        this.config = await request("config");
+        if (section === "AI Chat" || section === "Model Settings") this.models = await request("models");
+        await this.refreshStatus();
+        if (this.section !== section) return;
+        const { agents, model } = this.config;
+        const names = Object.keys(agents).filter((name) => agents[name].enabled);
+        element("agent").innerHTML = options(names, this.agent || element("agent").value || "general");
+        this.agent = null;
+        if (section === "AI Chat") this.chatModelPicker();
+        if (!element("context").value) element("context").value = model.context;
+        this.updateResearch();
+        if (section === "AI Chat" && (!this.thread.childElementCount || (!this.id && !this.busy))) await this.messages();
+        if (section === "Chat History") await this.history(offset);
+        if (section === "Model Settings") this.modelSettings(model);
+        if (section === "AI Permissions") this.permissions(this.config.permissions);
+        if (section === "Agents") this.agents(agents);
+        if (section === "Schedules") this.schedules(this.status.schedules);
+        if (section === "AI Evaluations") await this.evaluations(offset);
+        if (section === "Focus Rules") await this.rules(offset);
+    }
+
+    updateResearch() {
+        element("public").hidden = !this.config.agents[element("agent").value]?.tools.includes("research");
+    }
+
+    get selectedModel() {
+        return this.chatModel || this.config?.model.path || "";
+    }
+
+    chatModelPicker() {
+        const picker = element("model");
+        const paths = new Map(this.models.map(({ path, name }) => [path, name]));
+        const saved = this.config.model.path;
+        for (const path of [saved, this.selectedModel]) {
+            if (path && !paths.has(path)) paths.set(path, path);
+        }
+        picker.replaceChildren();
+        if (!this.selectedModel) picker.add(new Option("Select a model", ""));
+        for (const [path, name] of paths) {
+            picker.add(new Option(name + (path === saved ? " (default)" : ""), path));
+        }
+        picker.add(new Option("Model settings…", "settings"));
+        picker.value = this.selectedModel;
+        picker.title = this.selectedModel || "Select a model";
+    }
+
+    async conversation(row) {
+        if (this.busy) throw new Error("Stop generation before switching conversations.");
+        this.id = row?.id;
+        this.chatModel = row?.model;
+        this.agent = row?.agent.name || "general";
+        element("system").value = row?.agent.system || "";
+        element("input").value = element("lookup").value = "";
+        this.thread.replaceChildren();
+        await this.open("AI Chat");
+    }
+
+    message(row) {
+        const node = document.createElement("article");
+        const user = row.role === "user";
+        node.className = "ai-message" + (user ? " ai-user" : "");
+        node.innerHTML = `<header><strong>${user ? "You" : escape(row.metadata?.agent?.name || "Concentrate")}</strong>
+            <small>${row.created_at ? date(row.created_at) : ""}</small></header>
+            <div class="ai-markdown"></div>`;
+        const header = node.firstElementChild;
+        const body = node.lastElementChild;
+        this.thread.append(node);
+        if (user) {
+            body.classList.add("whitespace-pre-wrap");
+            body.textContent = row.content;
+        } else renderReply(body, row.content);
+        if (row.content) copy(header, row.content);
+        for (const tool of row.tools || []) {
+            node.insertAdjacentHTML("beforeend", `<details><summary>${escape(tool.tool)} · ${escape(tool.state)}</summary>
+                <pre>${pretty(tool.arguments)}\n${pretty(tool.result)}</pre></details>`);
+        }
+        if (row.metadata?.error && !user) node.insertAdjacentHTML("beforeend", `<p class="text-red-500">${escape(row.metadata.error)}</p>`);
+        for (const warning of row.metadata?.warnings || []) {
+            if (!user) node.insertAdjacentHTML("beforeend", `<small>${escape(warning)}</small>`);
+        }
+        return body;
+    }
+
+    nearBottom() {
+        return this.thread.scrollHeight - this.thread.scrollTop - this.thread.clientHeight < 100;
+    }
+
+    async messages(preserveScroll = false) {
+        const limit = 30;
+        if (!this.id) {
+            this.thread.replaceChildren();
+            const welcome = document.createElement("div");
+            welcome.className = "ai-empty";
+            welcome.innerHTML = `<img src="/favicon.svg" alt="" width="48" height="48">
+                <h3>What should we work on?</h3>
+                <p class="ai-muted">${this.selectedModel ? "Plan your day, review your focus or pick up an earlier conversation." :
+                "Select a local GGUF model to start chatting."}</p>
+                <div class="ai-suggestions"></div>`;
+            this.thread.append(welcome);
+            const actions = welcome.lastElementChild;
+            if (!this.selectedModel) {
+                button(actions, "Open Model Settings", () => this.open("Model Settings")).className = "primary";
+                return;
+            }
+            for (const [icon, prompt] of [["today", "Plan my day"], ["insights", "Review this morning’s focus"],
+                ["forum", "What did we decide last week?"]]) {
+                const suggestion = button(actions, prompt, () => {
+                    element("input").value = prompt;
+                    element("input").focus();
+                });
+                suggestion.insertAdjacentHTML("afterbegin",
+                    `<span class="material-symbols-outlined" aria-hidden="true">${icon}</span>`);
+            }
+            return;
+        }
+        const page = await request("messages", { id: this.id });
+        const scrollTop = preserveScroll && !this.nearBottom() ? this.thread.scrollTop : null;
+        this.thread.replaceChildren();
+        const older = async (offset) => {
+            const rows = await request("messages", { id: this.id, offset });
+            const before = this.thread.scrollHeight;
+            const rest = [...this.thread.children].slice(1);
+            this.thread.replaceChildren();
+            if (rows.length === limit) button(this.thread, "Earlier messages", () => older(offset + limit));
+            rows.forEach((row) => this.message(row));
+            this.thread.append(...rest);
+            this.thread.scrollTop = this.thread.scrollHeight - before;
+        };
+        if (page.length === limit) button(this.thread, "Earlier messages", () => older(limit));
+        page.forEach((row) => this.message(row));
+        const last = page.at(-2);
+        if (last?.role === "user" && page.at(-1)?.role === "assistant") {
+            const retry = button(this.thread.lastElementChild, "", () => this.send(last.content));
+            retry.className = "ai-regenerate";
+            retry.title = "Regenerate response";
+            retry.setAttribute("aria-label", retry.title);
+            retry.innerHTML = `<svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24"
+                fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M20 11a8 8 0 1 0-2.3 6.7M20 5v6h-6"/></svg>`;
+        }
+        this.thread.scrollTop = scrollTop ?? this.thread.scrollHeight;
+    }
+
+    async send(retry) {
+        if (this.busy) return request("cancel", { key: "chat/" + this.id });
+        element("options").open = false;
+        const prompt = retry || element("input").value.trim();
+        if (!prompt) return;
+        const agent = element("agent").value;
+        if (!agent) throw new Error("Enable an agent first.");
+        const model = this.selectedModel;
+        if (!model) return this.open("Model Settings");
+        const body = { prompt, agent, model, regenerate: !!retry, context: Number(element("context").value), system: element("system").value };
+        if (!element("public").hidden) {
+            body.lookup = element("lookup").value.trim();
+            body.source = element("source").value;
+            if (!body.lookup) throw new Error("Enter a public lookup first.");
+        }
+        this.busy = true;
+        element("send").textContent = "Stop";
+        element("new").disabled = true;
+        element("model").disabled = true;
+        let frame = null;
+        try {
+            if (!this.id) {
+                this.id = (await request("new", { title: [...prompt].slice(0, 48).join(""), agent, model })).id;
+                this.thread.replaceChildren();
+            }
+            this.chatModel = model;
+            this.thread.querySelector(".ai-regenerate")?.remove();
+            this.message({ role: "user", content: prompt });
+            const output = this.message({ role: "assistant", content: "" });
+            const activity = document.createElement("small");
+            output.before(activity);
+            activity.textContent = "Preparing…";
+            this.thread.scrollTop = this.thread.scrollHeight;
+            const response = await request("chat", { ...body, id: this.id });
+            element("input").value = element("lookup").value = "";
+            const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+            let buffer = "", done = false;
+            let reply = "";
+            const paint = () => {
+                frame = null;
+                const follow = this.nearBottom();
+                renderReply(output, reply);
+                if (follow) this.thread.scrollTop = this.thread.scrollHeight;
+            };
+            while (true) {
+                const chunk = await reader.read();
+                if (chunk.done) break;
+                buffer += chunk.value;
+                const lines = buffer.split("\n");
+                buffer = lines.pop();
+                for (const line of lines) {
+                    const event = JSON.parse(line);
+                    if (event.error) throw new Error(event.error);
+                    if (event.activity) {
+                        const tool = event.activity;
+                        activity.textContent = tool.warning || `${tool.tool} · ${tool.error || tool.state}`;
+                    }
+                    if (event.delta) {
+                        activity.textContent = "";
+                        reply += event.delta;
+                        if (frame === null) frame = requestAnimationFrame(paint);
+                    }
+                    if ("done" in event) done = event.done;
+                }
+            }
+            if (!done) throw new Error("Response interrupted.");
+        } finally {
+            if (frame !== null) cancelAnimationFrame(frame);
+            this.busy = false;
+            element("send").textContent = "Send";
+            element("new").disabled = false;
+            element("model").disabled = false;
+            await this.messages(true);
+            await this.refreshStatus();
+        }
+    }
+
+    paging(offset, count, size = 20) {
+        const actions = document.createElement("div");
+        actions.className = "ai-row";
+        this.panel.append(actions);
+        if (offset) button(actions, "Previous", () => this.open(this.section, offset - size));
+        if (count === size) button(actions, "Next", () => this.open(this.section, offset + size));
+    }
+
+    async history(offset) {
+        form(this.panel, "Chat History", input("Find a title or message", "query", this.query), "Search", ({ query }) => {
+            this.query = query;
+            return this.open("Chat History");
+        });
+        const rows = await request("history", { query: this.query || "", offset });
+        if (!rows.length) card(this.panel, "<p>No conversations here yet.</p>");
+        for (const row of rows) {
+            const actions = card(this.panel, `<h3>${escape(row.title)}</h3><p>${escape(row.excerpt)}</p>
+                <small>${date(row.updated_at)} · ${escape(row.agent.name)}</small>`);
+            button(actions, "Continue", () => this.conversation(row));
+            button(actions, "Rename", async () => {
+                const title = prompt("Conversation title", row.title)?.trim();
+                if (title) {
+                    await request("rename", { id: row.id, title });
+                    await this.open(this.section, offset);
+                }
+            });
+            button(actions, "Export JSON", async () => {
+                let messages = [], page;
+                do {
+                    page = await request("messages", { id: row.id, offset: messages.length });
+                    messages = page.concat(messages);
+                } while (page.length === 30);
+                const link = document.createElement("a");
+                link.href = URL.createObjectURL(new Blob([JSON.stringify({ ...row, messages }, null, 2)], { type: "application/json" }));
+                link.download = "conversation-" + row.id + ".json";
+                link.click();
+                setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+            });
+            button(actions, "Save to Anytype", async () => {
+                const space = await request("space");
+                if (!space) throw new Error("Pair Anytype and choose a space in Tasks.");
+                const latest = (await request("messages", { id: row.id })).at(-1);
+                if (!latest) throw new Error("This conversation is empty.");
+                if (!confirm(`Save completed exchanges to an AI object in Anytype space ${space}? Members of this space may see the conversation.`)) return;
+                let count = 0;
+                while (!(await request("export", { id: row.id, space, through: latest.id })).done) count++;
+                actions.append(document.createTextNode(`Saved ${count} new exchanges.`));
+            });
+            button(actions, "Delete", async () => {
+                if (!confirm("Delete this conversation and its tool results?")) return;
+                await request("delete", { id: row.id });
+                if (this.id === row.id) {
+                    this.id = null;
+                    this.chatModel = null;
+                    this.thread.replaceChildren();
+                }
+                await this.open(this.section, offset);
+            });
+        }
+        this.paging(offset, rows.length);
+    }
+
+    modelSettings(model) {
+        const fields = '<label>Default model<select id="ai-default-model"></select></label>' +
+            input("Absolute GGUF path", "path", model.path) +
+            "<p>New chats and scheduled analyses use this model. You can switch models in the chat toolbar.</p>" +
+            '<div class="ai-fields">' + Object.entries({
+                context: "Context tokens", threads: "CPU threads", gpu_layers: "GPU layers (−1 for all)",
+                temperature: "Temperature", top_k: "Top K", top_p: "Top P", unload_minutes: "Unload after minutes (0 immediately)",
+            }).map(([key, label]) => input(label, key, model[key], "number")).join("") + "</div>" +
+            select("Public search provider", "provider", ["duckduckgo", "brave", "google"], model.provider) +
+            "<p>Google Scholar uses SerpApi. Vulkan requires a Vulkan-enabled build. Save changes before loading.</p>";
+        const actions = form(this.panel, "Local model", fields, "Save default", async (data) => {
+            await request("model", data);
+            if (!this.id) this.chatModel = null;
+            element("context").value = data.context;
+            await this.open(this.section);
+        });
+        const picker = element("default-model");
+        const path = actions.parentElement.elements.path;
+        picker.add(new Option("No default", ""));
+        for (const item of this.models) picker.add(new Option(item.name, item.path));
+        picker.add(new Option("Custom path…", "custom"));
+        picker.value = model.path;
+        if (picker.selectedIndex < 0) picker.value = "custom";
+        const updatePath = () => {
+            const custom = picker.value === "custom";
+            path.parentElement.hidden = !custom;
+            path.required = custom;
+            if (!custom) path.value = picker.value;
+        };
+        picker.onchange = updatePath;
+        updatePath();
+        if (!this.models.length) picker.parentElement.insertAdjacentHTML("afterend",
+            "<p>No GGUF files found in ~/Models. Choose a custom path or add files and reopen Model Settings.</p>");
+        button(actions, "Load default", () => request("load"));
+        button(actions, "Unload", () => request("unload"));
+        for (const provider of ["brave", "scholar"]) {
+            const controls = form(this.panel, provider === "brave" ? "Brave Search" : "Google Scholar",
+                input("API key", "key", "", "password"), "Save in keyring", async (data) => {
+                    if (!data.key) throw new Error("Enter a key.");
+                    await request("credential", { provider, key: data.key });
+                    controls.parentElement.reset();
+                });
+            button(controls, "Check key", async () => {
+                const result = await request("credential", { provider });
+                controls.lastElementChild.textContent = result.configured ? "Key saved" : "No key available";
+            });
+            button(controls, "Forget", async () => {
+                if (confirm("Remove the shared provider key from the keyring?")) {
+                    await request("credential", { provider, key: "" });
+                    await this.open(this.section);
+                }
+            });
+            controls.append(document.createElement("span"));
+        }
+    }
+
+    permissions(data) {
+        const lines = (text) => text.split("\n").map((item) => item.trim()).filter(Boolean);
+        form(this.panel, "AI Permissions",
+            select("Autonomy", "mode", ["observe", "suggest", "assist", "enforce"], data.mode) +
+            `<p>Observe stores assessments. Suggest allows reminders and proposals. Assist applies approved temporary rules. Enforce also supports optional window closing.</p>
+            <div class="ai-fields">${input("Maximum automatic minutes", "max_minutes", data.max_minutes, "number")}
+            ${input("Notification cooldown in minutes", "cooldown", data.cooldown, "number")}</div>
+            ${input("Professional objectives", "objectives", data.objectives, "textarea")}
+            ${input("Approved automatic targets, one per line", "allow", data.allow.join("\n"), "textarea")}
+            <p>Use exact entries such as website:example.com, application:mpv or window:Video.</p>
+            ${input("Protected apps, titles and domains, one per line", "protected", data.protected.join("\n"), "textarea")}
+            ${check("Allow closing restricted mpv and imv windows in Enforce mode", "close", data.close)}
+            <p>Closing also requires an approved application target. Other windows stay open. Pause automation to suspend interventions and scheduled checks.</p>`,
+            "Save permissions", async (body) => {
+                await request("permissions", { ...body, allow: lines(body.allow), protected: lines(body.protected) });
+                await this.refreshStatus();
+            });
+    }
+
+    agents(agents) {
+        const scopes = ["activity", "history", "tasks", "actions", "research"];
+        const edit = (agent) => {
+            this.panel.replaceChildren();
+            const fields = input("Agent name", "name", agent.name) + input("Markdown instructions", "prompt", agent.prompt, "textarea") +
+                check("Enabled", "enabled", agent.enabled) + '<div class="ai-row">' +
+                scopes.map((scope) => check(scope, scope, agent.tools.includes(scope))).join("") +
+                "</div><p>Leave all tools unchecked for a prompt-only agent. Select research alone for public lookups.</p>";
+            form(this.panel, "Edit agent", fields, "Save agent", async (data) => {
+                const tools = scopes.filter((scope) => data[scope]);
+                await request("agent", { name: data.name, prompt: data.prompt, enabled: data.enabled, tools });
+                await this.open("Agents");
+            });
+        };
+        button(this.panel, "Create agent", () => edit({ name: "", prompt: "", tools: [], enabled: true }));
+        for (const agent of Object.values(agents)) {
+            const actions = card(this.panel, `<h3>${escape(agent.name)} · ${agent.enabled ? "Enabled" : "Disabled"}</h3>
+                <p>${escape(agent.prompt)}</p><small>${escape(agent.tools.join(" · ") || "Prompt only")}</small>`);
+            button(actions, "Edit", () => edit(agent));
+        }
+    }
+
+    schedules(schedules) {
+        const edit = (item) => {
+            this.panel.replaceChildren();
+            form(this.panel, "Schedule",
+                input("Name", "name", item.name) + select("Agent", "agent", Object.keys(this.config.agents), item.agent) +
+                input("Evaluation objective", "objective", item.objective, "textarea") +
+                `<div class="ai-fields">
+                ${select("Frequency", "kind", ["interval", "daily", "weekly"], item.kind)}
+                ${input("Interval in minutes", "minutes", item.minutes, "number")}
+                ${input("Calendar time", "at", item.at, "time")}
+                ${input("Active weekdays (0 Sun to 6 Sat)", "weekdays", item.weekdays)}
+                ${input("Start hour", "start", item.start, "number")}
+                ${input("End hour, exclusive", "end", item.end, "number")}</div>
+                ${check("Enabled", "enabled", item.enabled)}
+                <p>Daily and weekly reviews run on selected days and examine the previous day or week. Focus checks review the last 15 minutes. Scheduled reviews never search online.</p>`,
+                "Save schedule", async (data) => {
+                    await request("schedule", data);
+                    await this.open("Schedules");
+                });
+        };
+        button(this.panel, "New schedule", () => edit({ ...schedules.focus_check, name: "", objective: "" }));
+        for (const item of Object.values(schedules)) {
+            const actions = card(this.panel, `<h3>${escape(item.name)} · ${item.enabled ? "Enabled" : "Disabled"}</h3>
+                <p>${escape(item.objective)}</p>
+                <span>${escape(item.agent)} · ${item.kind === "interval" ? "Every " + item.minutes + " min" : escape(item.kind + " " + item.at)}
+                · ${["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"].filter((_, i) => item.weekdays.includes(i)).join(" ")} · ${item.start}–${item.end}h</span>
+                <small data-schedule="${escape(item.name)}">Last ${date(item.last)} · Next ${date(item.next)}</small>`);
+            button(actions, "Run now", async () => {
+                await request("run", { name: item.name });
+                await this.refreshStatus();
+            });
+            button(actions, "Cancel", () => request("cancel", { key: "schedule/" + item.name }));
+            button(actions, "Edit", () => edit(item));
+            button(actions, item.enabled ? "Disable" : "Enable", async () => {
+                await request("schedule", { ...item, enabled: !item.enabled });
+                await this.open(this.section);
+            });
+        }
+    }
+
+    async evaluations(offset) {
+        button(this.panel, "Refresh assessments", () => this.open(this.section, offset));
+        const rows = await request("evaluations", { offset });
+        if (!rows.length) card(this.panel, "<p>Run a schedule to see its assessment here.</p>");
+        for (const row of rows) {
+            const actions = card(this.panel, `<h3>${escape(row.schedule)} · ${escape(row.status)}</h3>
+                <small>${date(row.from)} – ${date(row.to)}</small><p>${escape(row.summary)}</p>
+                <strong>${escape(row.error || row.current_priority)}</strong>
+                <details><summary>Evidence and actions (${row.executed.length})</summary><pre>${pretty(row)}</pre></details>
+                <p>${escape(row.feedback)}</p>`);
+            button(actions, "Give feedback", async () => {
+                const feedback = prompt("Feedback on this assessment", row.feedback);
+                if (feedback === null) return;
+                await request("feedback", { id: row.id, feedback });
+                await this.open(this.section, offset);
+            });
+        }
+        this.paging(offset, rows.length);
+    }
+
+    async rules(offset) {
+        const [rules, audit] = await Promise.all([request("rules"), request("audit", { offset })]);
+        const edit = (rule) => {
+            this.panel.replaceChildren();
+            form(this.panel, "Focus restriction", select("Target type", "target_type", ["application", "website", "window"], rule.target_type) +
+                input("Exact application ID, domain or window title", "target", rule.target) + input("Reason", "reason", rule.reason) +
+                '<div class="ai-fields">' + input("Minutes (0 permanent)", "duration_minutes", rule.duration_minutes, "number") +
+                select("Scope", "scope", ["always", "focus", "scheduled"], rule.scope) +
+                input("Scheduled weekdays (0 Sun to 6 Sat)", "weekdays", rule.weekdays) +
+                input("Start hour", "start", rule.start, "number") + input("End hour", "end", rule.end, "number") +
+                "</div><p>Focus applies during Pomodoro work. Scheduled rules use local time. A rule redirects focus to the preceding window when possible.</p>",
+                "Apply rule", async (data) => {
+                    await request("rule", { ...data, id: rule.id, action: rule.id ? "update_rule" : "create_rule" });
+                    await this.open("Focus Rules");
+                });
+        };
+        button(this.panel, "Add restriction", () => edit({ duration_minutes: 30, start: 0, end: 24, weekdays: "1234560" }));
+        for (const row of rules.reverse()) {
+            const state = row.pending ? "Needs approval" : !row.enabled ? "Disabled" :
+                row.expires && row.expires * 1000 < Date.now() ? "Expired" : "Enabled";
+            const actions = card(this.panel, `<h3>${escape(row.target)} · ${state}</h3><p>${escape(row.reason)}</p>
+                <small>${escape(row.target_type)} · ${escape(row.scope)} · ${row.duration_minutes ? row.duration_minutes + " min" : "Permanent"}
+                ${row.expires ? " · Ends " + date(row.expires) : ""}</small>
+                <details><summary>Rule details</summary><pre>${pretty(row)}</pre></details>`);
+            const change = (action) => async () => {
+                await request("rule", { action, id: row.id });
+                await this.open(this.section);
+            };
+            if (row.pending) button(actions, "Approve", change("approve_rule"));
+            button(actions, "Edit", () => edit(row));
+            if (row.enabled || row.pending) button(actions, "Disable", change("disable_rule"));
+            button(actions, "Remove", change("remove_rule"));
+        }
+        card(this.panel, "<h3>Action log</h3>");
+        for (const row of audit) {
+            card(this.panel, `<details><summary>${date(row.at)} · ${escape(row.entry.action)}</summary><pre>${pretty(row.entry)}</pre></details>`);
+        }
+        this.paging(offset, audit.length, 25);
+    }
+}

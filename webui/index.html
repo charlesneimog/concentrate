@@ -1,7 +1,7 @@
-<!i-was-monitoringdoctype html>
+<!doctype html>
 <html lang="en">
     <head>
-        <title>Focus Dashboard - Tasks Light View</title>
+        <title>Concentrate · AI Chat</title>
         <meta charset="utf-8" />
         <meta content="width=device-width, initial-scale=1.0" name="viewport" />
 
@@ -38,6 +38,10 @@
             </div>
 
             <nav class="flex-1 px-4 space-y-1 overflow-y-auto bg-white text-gray-900 dark:bg-gray-800 dark:text-white">
+                <a class="nav-link flex items-center gap-3 px-3 py-2.5 rounded-lg group transition-all" href="#assistant" data-view="assistant">
+                    <span class="material-symbols-outlined dark:text-primary-dark" aria-hidden="true">forum</span>
+                    <span class="text-sm dark:text-white">AI Chat</span>
+                </a>
                 <a
                     class="nav-link flex items-center gap-3 px-3 py-2.5 rounded-lg group transition-all hover:bg-gray-50 dark:hover:bg-gray-700"
                     href="#"
@@ -133,14 +137,67 @@
                 </div>
             </div>
         </aside>
-        <nav aria-label="Dashboard" class="flex md:hidden gap-2 p-2 border-b border-gray-200 dark:border-gray-700">
+        <nav aria-label="Dashboard" class="flex md:hidden flex-wrap gap-2 p-2 border-b border-gray-200 dark:border-gray-700">
+            <a href="#assistant" data-view="assistant" class="nav-link rounded px-2 py-1">Chat</a>
             <a href="#tasks" data-view="tasks" class="nav-link rounded px-2 py-1">Tasks</a>
             <a href="#history" data-view="history" class="nav-link rounded px-2 py-1">History</a>
             <a href="#pomodoro" data-view="pomodoro" class="nav-link rounded px-2 py-1">Pomodoro</a>
             <a href="#behavior" data-view="behavior" class="nav-link rounded px-2 py-1">Behavior</a>
         </nav>
         <main class="flex-1 flex flex-col min-w-0 overflow-y-auto bg-white dark:bg-gray-900 relative">
-            <div id="view-tasks" class="flex flex-col min-w-0">
+            <div id="ai-full" class="contents"></div>
+            <section id="view-assistant" class="min-w-0 h-full">
+                <header id="ai-header">
+                    <div>
+                        <h2 id="ai-title" class="text-2xl font-bold tracking-tight">AI Chat</h2>
+                        <div id="ai-status" class="text-sm text-gray-500 dark:text-gray-400 mt-1" role="status"></div>
+                    </div>
+                    <div class="ai-row">
+                        <button id="ai-expand" hidden>Expand</button>
+                        <button id="ai-back" hidden>Back to chat</button>
+                        <button id="ai-history"><span aria-hidden="true" class="material-symbols-outlined">history</span>Chat History</button>
+                        <details id="ai-manage">
+                            <summary>Manage<span aria-hidden="true" class="material-symbols-outlined">expand_more</span></summary>
+                            <nav id="ai-nav" aria-label="Assistant"></nav>
+                        </details>
+                        <button id="ai-pause">Pause automation</button>
+                        <button id="ai-new" class="primary"><span class="material-symbols-outlined" aria-hidden="true">add</span>New chat</button>
+                    </div>
+                </header>
+                <p id="ai-error" class="text-red-600 dark:text-red-400" role="alert" hidden></p>
+                <div id="ai-chat">
+                    <div id="ai-thread" aria-label="Conversation" tabindex="0"></div>
+                    <form id="ai-compose">
+                        <div id="ai-public" hidden>
+                            <label>Research source <select id="ai-source">
+                                <option value="web_search">Search provider</option>
+                                <option value="web_fetch">Read URL</option>
+                                <option value="wikipedia_search">Wikipedia</option>
+                                <option value="wikipedia_read">Wikipedia article</option>
+                                <option value="researchgate_search">ResearchGate</option>
+                            </select></label>
+                            <label>Public query, title or URL <input id="ai-lookup" maxlength="512" autocomplete="off"></label>
+                            <p>Only this lookup goes online. Keep it free of personal data. Research starts without chat history.</p>
+                        </div>
+                        <textarea rows="2" id="ai-input" aria-label="Message" placeholder="Ask about your day or plan your next step…" maxlength="24000"></textarea>
+                        <div id="ai-toolbar">
+                            <label><span class="sr-only">Agent</span><select id="ai-agent"></select></label>
+                            <select id="ai-model" aria-label="Chat model"></select>
+                            <details id="ai-options">
+                                <summary aria-label="Chat options" title="Chat options"><span aria-hidden="true" class="material-symbols-outlined">tune</span></summary>
+                                <div>
+                                    <label>Context tokens <input type="number" id="ai-context" min="2048" max="131072"></label>
+                                    <label>Additional system prompt <textarea id="ai-system" maxlength="4096"></textarea></label>
+                                    <small class="ai-muted">Shift + Enter adds a new line.</small>
+                                </div>
+                            </details>
+                            <button id="ai-send" class="primary">Send</button>
+                        </div>
+                    </form>
+                </div>
+                <div id="ai-panel" hidden></div>
+            </section>
+            <div id="view-tasks" class="hidden flex flex-col min-w-0">
                 <header
                     class="pt-8 pb-6 px-8 flex flex-col gap-6 bg-white dark:bg-gray-900 text-gray-900 dark:text-white"
                 >
@@ -193,6 +250,7 @@
                     </div>
                 </header>
 
+                <div id="ai-inline" class="lg:hidden"></div>
                 <!-- Shared editor -->
                 <div
                     id="category-editor"
@@ -937,9 +995,14 @@
 
         <aside
             id="tasks-aside"
-            class="w-80 hidden lg:flex flex-col overflow-y-auto bg-white dark:bg-gray-800 border-l border-gray-200 dark:border-gray-700"
+            class="w-80 hidden flex-col overflow-y-auto bg-white dark:bg-gray-800 border-l border-gray-200 dark:border-gray-700"
         >
-            <div class="p-6 space-y-8 bg-white dark:bg-gray-800">
+            <div id="ai-switch" class="flex gap-1 p-2 m-4 mb-0 rounded-xl bg-gray-100 dark:bg-gray-900 text-sm font-medium">
+                <button id="ai-show-chat" aria-pressed="true">AI Chat</button>
+                <button id="ai-show-stats" aria-pressed="false">Session Stats</button>
+            </div>
+            <div id="ai-dock"></div>
+            <div id="session-stats" class="p-6 space-y-8 bg-white dark:bg-gray-800" hidden>
                 <!-- Header -->
                 <h3 class="text-base font-semibold text-gray-900 dark:text-white tracking-tight">Session Stats</h3>
 
@@ -1029,7 +1092,7 @@
 
         <aside
             id="history-aside"
-            class="w-80 hidden lg:flex flex-col overflow-y-auto bg-white dark:bg-gray-800 border-l border-gray-200 dark:border-gray-700"
+            class="w-80 hidden flex-col overflow-y-auto bg-white dark:bg-gray-800 border-l border-gray-200 dark:border-gray-700"
         >
             <div class="p-6 space-y-8 bg-white dark:bg-gray-800">
                 <!-- Header -->
@@ -1323,6 +1386,7 @@
             </div>
         </div>
 
+        <script src="/markdown.js"></script>
         <script type="module" src="/main.js"></script>
     </body>
 </html>

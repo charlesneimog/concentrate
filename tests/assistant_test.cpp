@@ -1,0 +1,416 @@
+#include "assistant.hpp"
+#include "sqlite.hpp"
+#include "web.hpp"
+
+#include <filesystem>
+#include <iostream>
+#include <unistd.h>
+
+using Json = nlohmann::json;
+
+namespace {
+void Check(bool pass, const char *why) {
+    if (!pass) throw std::runtime_error(why);
+}
+
+void Storage() {
+    char file[] = "/tmp/concentrate-ai-XXXXXX";
+    close(mkstemp(file));
+    const Json agent = {{"name", "test"}, {"prompt", "Answer briefly."}};
+    const Json meta = {{"model", "local.gguf"}, {"agent", agent}};
+    const Json tool = {{"tool", "test"},
+                       {"arguments", Json::object()},
+                       {"result", {{"value", 1}}},
+                       {"state", "done"}};
+    std::int64_t id;
+    {
+        SQLite db(file);
+        db.InsertEventNew("editor", "old", "Work", 100, 200, 100, 1);
+        id = db.CreateConversation("Initial", "local.gguf", agent);
+        db.SaveTurn(id, "Discuss strategy", "Saturday", meta, Json::array({tool}));
+        db.SaveTurn(id, "Continue", "Sunday", meta, Json::array());
+        db.EditConversation(id, "Goals", false);
+        db.CreateConversation("Other", "local.gguf", agent);
+    }
+    {
+        SQLite db(file);
+        Check(db.Activity(120, 140, 10)["events"][0]["seconds"] == 20, "clipped interval");
+        Check(db.Conversations("strategy", 1, 0).at(0)["title"] == "Goals", "FTS after restart");
+        Check(db.Conversations("Goals", 1, 0).size() == 1, "title search");
+        Check(db.Messages(id, 2, 2, true)[1]["tools"][0]["result"]["value"] == 1,
+              "tool persistence");
+        Check(db.Messages(id, 2, 0, false)[1]["content"] == "Sunday", "paging");
+        const auto through = db.Messages(id, 2, 0, false)[1]["id"].get<std::int64_t>();
+        auto exchange = db.ExportExchange(id, "work", through);
+        Check(exchange["markdown"].get<std::string>().contains("Saturday") &&
+                  exchange == db.ExportExchange(id, "work", through),
+              "stable export retry");
+        db.MarkExported(id, "work", exchange["message"], "page");
+        exchange = db.ExportExchange(id, "work", through);
+        Check(exchange["object"] == "page" && exchange["message"] == through, "append next turn");
+        db.MarkExported(id, "work", through, "page");
+        Check(db.ExportExchange(id, "work", through).is_null(), "skip already saved messages");
+        db.SaveTurn(id, "password: example", "Bearer example", meta, Json::array());
+        Check(!db.Messages(id, 2, 0, true).dump().contains("example"), "credential redaction");
+        db.EditConversation(id, "", true);
+        Check(db.Conversations("strategy", 2, 0).empty() && db.Messages(id, 5, 0, true).empty(),
+              "delete");
+        Check(db.Conversations("", 10, 0).size() == 1, "independent chats");
+    }
+    std::filesystem::remove(file);
+}
+
+void Research() {
+    Registry registry;
+    WebOptions options;
+    options.braveKey = "test_secret";
+    int calls = 0;
+    options.braveFetch = [&](const auto &, int, const auto &) {
+        ++calls;
+        return R"({"web":{"results":[{"title":"Example","url":"https://example.com","description":"hello"},{"title":"test_secret","url":"https://example.com"}]}})";
+    };
+    Web::InternetTools(registry, options);
+    Json args = {{"provider", "brave"}, {"query", "test"}};
+    Check(registry.Execute("web_search", args).contains("error") && calls == 0, "fail closed");
+    auto allow = [](const auto &, const auto &) { return true; };
+    auto data = registry.Execute("web_search", args, allow);
+    Check(data["results"].size() == 1 && !data.dump().contains("test_secret"), "key filtering");
+    args["bogus"] = 1;
+    Check(registry.Execute("web_search", args, allow).contains("error") && calls == 1,
+          "reject unknown arguments");
+}
+
+Json Decision() {
+    return {{"status", "distracted"},
+            {"confidence", .9},
+            {"summary", "Repeated unrelated activity"},
+            {"current_priority", "Writing"},
+            {"evidence",
+             Json::array(
+                 {{{"application", "mpv"}, {"duration_seconds", 60}, {"reason", "Unrelated"}}})},
+            {"actions", Json::array({{{"type", "create_rule"},
+                                      {"target_type", "application"},
+                                      {"target", "mpv"},
+                                      {"duration_minutes", 15},
+                                      {"reason", "Repeated unrelated activity"}}})}};
+}
+
+void MissedSchedules() {
+    using namespace std::chrono_literals;
+    SQLite db(":memory:");
+    Anytype api("http://127.0.0.1", [](auto &) { return std::string{}; });
+    const auto now = std::time(nullptr);
+    Json schedules;
+    {
+        Assistant setup(db, api, [] {});
+        setup.Request("model", {{"path", "/test.gguf"}});
+        auto item = setup.Request("status", Json::object())["schedules"]["focus_check"];
+        item.update({{"agent", "activity"}, {"weekdays", "0123456"}, {"start", 0},
+                     {"end", 24}, {"kind", "daily"}, {"next", now - 3600}});
+        for (const auto *name : {"daily", "weekly", "interval", "future", "focus_check"}) {
+            item["name"] = name;
+            schedules[name] = item;
+        }
+        std::tm local{};
+        localtime_r(&now, &local);
+        auto &weekly = schedules["weekly"];
+        weekly["kind"] = "weekly";
+        weekly["weekdays"] = std::to_string((local.tm_wday + 5) % 7);
+        weekly["next"] = Assistant::NextRun(weekly, now - 14 * 86400);
+        schedules["interval"]["kind"] = "interval";
+        schedules["future"]["next"] = now + 3600;
+        schedules["focus_check"]["enabled"] = false;
+    }
+    db.SaveAssistantValue("schedules", schedules);
+
+    const Json current = {{"status", "active"}, {"window_id", 1}};
+    std::atomic<int> calls = 0;
+    auto loader = [&](const ModelOptions &, std::atomic<bool> &) {
+        return [&](const Json &messages, const Json &, const Output &, const std::string &) {
+            ++calls;
+            auto result = Decision();
+            const auto context = Json::parse(messages.back().at("content").get<std::string>());
+            if (context.at("to_unix").get<double>() - context.at("from_unix").get<double>() > 86400)
+                result["actions"] = Json::array({{{"type", "notify"}, {"message", "Weekly review"}}});
+            return Json{{"role", "assistant"}, {"content", result.dump()}};
+        };
+    };
+    auto waitUntil = [](auto ready) {
+        const auto until = std::chrono::steady_clock::now() + 3s;
+        while (!ready()) {
+            Check(std::chrono::steady_clock::now() < until, "missed schedule timeout");
+            std::this_thread::sleep_for(1ms);
+        }
+    };
+    {
+        Assistant assistant(db, api, [] {}, loader);
+        auto status = [&] { return assistant.Request("status", Json::object()); };
+        assistant.Observe({{"status", "no_window"}}, {}, {});
+        assistant.Request("load", Json::object());
+        waitUntil([&] { return status()["loaded"] == true; });
+        Check(status()["schedules"]["daily"]["next"] == now - 3600 && db.Evaluations(1, 0).empty(),
+              "keep missed analysis pending during desktop startup");
+
+        assistant.Observe(current, {}, {});
+        waitUntil([&] {
+            auto state = status();
+            return calls == 3 && state["active"] == "" && state["queued"] == 0;
+        });
+        const auto saved = db.AssistantValue("schedules");
+        for (const auto *name : {"daily", "weekly", "interval"}) {
+            const auto rows = db.Evaluations(2, 0, name);
+            Check(rows.size() == 1 && rows[0]["error"] == "" && saved[name]["next"] > now,
+                  "catch up once and persist the next run");
+        }
+        Check(calls == 3 && saved["future"]["next"] == now + 3600 &&
+                  saved["focus_check"]["next"] == 0,
+              "leave future and disabled schedules alone");
+        Check(db.Evaluations(1, 0, "weekly")[0]["executed"].empty(),
+              "late review does not intervene outside active days");
+    }
+    {
+        Assistant restarted(db, api, [] {}, loader);
+        restarted.Observe(current, {}, {});
+        restarted.Request("load", Json::object());
+        waitUntil([&] { return restarted.Request("status", Json::object())["loaded"] == true; });
+        Check(calls == 3 && db.Evaluations(10, 0).size() == 3, "no duplicate after restart");
+    }
+}
+
+void Scheduler() {
+    using namespace std::chrono_literals;
+    SQLite db(":memory:");
+    Anytype api("http://127.0.0.1", [](auto &) { return std::string{}; });
+    auto now = std::time(nullptr);
+    db.InsertEventNew("mpv", "Example", "Other", now - 60, now, 60, 2);
+    Json current = {{"status", "active"}, {"window_id", 3}, {"app", "mpv"},   {"title", "Example"},
+                    {"website", ""},      {"focus", true},  {"exempt", false}};
+    std::atomic<int> calls = 0, loads = 0;
+    std::atomic<bool> wait = false, started = false, bad = true;
+    std::vector<std::string> order;
+    std::string loadedPath;
+    Assistant assistant(
+        db, api, [] {},
+        [&](const ModelOptions &options, std::atomic<bool> &cancelled) {
+            loadedPath = options.path;
+            ++loads;
+            return [&](const Json &messages, const Json &tools, const Output &out,
+                       const std::string &schema) {
+                Check(messages[0]["content"].get<std::string>().contains("UTC offset"),
+                      "fresh time");
+                ++calls;
+                order.push_back(schema.empty() ? "chat" : "schedule");
+                started = true;
+                while (wait && !cancelled)
+                    std::this_thread::sleep_for(1ms);
+                if (schema.empty()) {
+                    if (messages.back()["role"] == "user") {
+                        Json function = {{"name", "concentrate_get_active_window"},
+                                         {"arguments", Json::object()}};
+                        return Json{{"role", "assistant"},
+                                    {"content", ""},
+                                    {"tool_calls", Json::array({{{"function", function}}})}};
+                    }
+                    Check(messages.back()["content"].get<std::string>().contains("mpv"),
+                          "native tool context");
+                    out("answer");
+                    return Json{{"role", "assistant"}, {"content", "answer"}};
+                }
+                auto decision = Decision();
+                if (bad) decision["actions"].push_back({{"type", "shell"}});
+                return Json{{"role", "assistant"}, {"content", decision.dump()}};
+            };
+        });
+    auto call = [&](const std::string &name, Json body = Json::object()) {
+        return assistant.Request(name, body);
+    };
+    auto idle = [&] {
+        auto until = std::chrono::steady_clock::now() + 3s;
+        while (std::chrono::steady_clock::now() < until) {
+            auto status = call("status");
+            if (status["active"] == "" && status["queued"] == 0) return;
+            std::this_thread::sleep_for(1ms);
+        }
+        throw std::runtime_error("worker timeout");
+    };
+    int closed = 0;
+    auto observe = [&](const Json &snapshot) {
+        assistant.Observe(
+            snapshot,
+            [&](bool close, std::int64_t) {
+                closed += close;
+                return true;
+            },
+            [](auto &) {});
+    };
+    auto run = [&] { call("run", {{"name", "focus_check"}}); };
+    auto schedule = call("status")["schedules"]["focus_check"];
+    Check(schedule["minutes"] == 15 && schedule["next"] > now, "default interval");
+    schedule["kind"] = "weekly";
+    schedule["weekdays"] = "1";
+    const auto monday = Assistant::NextRun(schedule, now);
+    std::tm local{};
+    localtime_r(&monday, &local);
+    Check(local.tm_wday == 1 && local.tm_hour == 9, "calendar weekday");
+    call("model", {{"path", "/test.gguf"}});
+    observe({{"status", "inactive"}});
+    run();
+    idle();
+    Check(calls == 0 && db.Evaluations(1, 0)[0]["status"] == "idle", "skip idle");
+    observe(current);
+    run();
+    idle();
+    Check(!db.Evaluations(1, 0)[0]["error"].empty() && call("rules").empty(),
+          "reject entire invalid decision");
+    bad = false;
+    run();
+    idle();
+    auto rules = call("rules");
+    Check(rules.size() == 1 && rules[0]["pending"] == true && rules[0]["enabled"] == false,
+          "Suggest needs approval");
+    call("rule", {{"action", "approve_rule"}, {"id", 1}});
+    observe(current);
+    Check(closed == 0, "no automatic closing by default");
+    call("permissions", {{"mode", "enforce"},
+                         {"close", true},
+                         {"allow", {"application:mpv"}},
+                         {"protected", {"mpv"}}});
+    observe(current);
+    Check(closed == 0, "protected targets");
+    call("permissions", {{"mode", "observe"}});
+    run();
+    idle();
+    auto count = calls.load();
+    run();
+    idle();
+    Check(calls == count && call("rules").size() == 1, "skip unchanged and observe only");
+    Check(db.Evaluations(1, 0)[0]["executed"].empty(), "observe does not intervene");
+    call("rule", {{"action", "create_rule"},
+                  {"target_type", "website"},
+                  {"target", "example.com"},
+                  {"duration_minutes", 5},
+                  {"reason", "Test"}});
+    auto browser = current;
+    browser["app"] = "firefox";
+    browser["website"] = "example.com";
+    browser["titles"] = false;
+    observe(browser);
+    Check(!assistant.WebsiteRule("example.com", true), "Observe suppresses site restrictions");
+    call("permissions", {{"mode", "suggest"}, {"protected", {"Example"}}});
+    observe(browser);
+    Check(!assistant.WebsiteRule("example.com", true), "protected title with title storage off");
+    browser["title"] = "Something else";
+    observe(browser);
+    Check(assistant.WebsiteRule("example.com", true) && !assistant.WebsiteRule("other.com", true),
+          "restrict only the confirmed exact domain");
+    call("permissions", {{"paused", true}});
+    Check(!assistant.WebsiteRule("example.com", true), "pause overrides restriction");
+    call("rule", {{"action", "remove_rule"}, {"id", 1}});
+    call("permissions", {{"mode", "assist"}, {"paused", false}, {"protected", Json::array()}});
+    auto repeat = schedule;
+    repeat["name"] = "recurring";
+    repeat["enabled"] = false;
+    call("schedule", repeat);
+    observe(current);
+    call("run", {{"name", "recurring"}});
+    idle();
+    Check(call("rules").size() == 1, "wait for recurring evidence");
+    auto changed = current;
+    changed["title"] = "Second video";
+    observe(changed);
+    call("run", {{"name", "recurring"}});
+    idle();
+    auto applied = call("rules").back();
+    Check(applied["automatic"] == true && applied["enabled"] == true && applied["expires"] > now &&
+              applied["target"] == "mpv",
+          "authorized temporary rule after repeated evidence");
+    call("rule", {{"action", "disable_rule"}, {"id", applied.at("id")}});
+    call("permissions", {{"mode", "observe"}});
+    observe(current);
+    schedule["name"] = "review";
+    schedule["agent"] = "weekly_review";
+    schedule["enabled"] = false;
+    call("schedule", schedule);
+    wait = true;
+    started = false;
+    call("run", {{"name", "review"}});
+    for (int i = 0; i < 1000 && !started; ++i)
+        std::this_thread::sleep_for(1ms);
+    Check(started, "scheduled worker started");
+    try {
+        call("run", {{"name", "review"}});
+        Check(false, "duplicate schedule");
+    } catch (const std::invalid_argument &) {
+    }
+    run();
+    const auto id = call("new", {{"title", "New"}, {"agent", "activity"}})["id"];
+    httplib::Response response;
+    assistant.Stream({{"id", id}, {"agent", "activity"}, {"prompt", "Active app?"}}, response);
+    const auto before = order.size();
+    wait = false;
+    idle();
+    Check(order.at(before) == "chat" && loads == 1, "interactive priority and shared model");
+    Check(db.Messages(id, 2, 0, true)[1]["tools"][0]["result"]["app"] == "mpv",
+          "chat executed real tool");
+    {
+        httplib::Response switched;
+        assistant.Stream({{"id", id}, {"agent", "activity"}, {"prompt", "Check again"},
+                          {"model", "/other.gguf"}}, switched);
+        idle();
+        Check(loadedPath == "/other.gguf" && call("history")[0]["model"] == "/other.gguf" &&
+                  call("config")["model"]["path"] == "/test.gguf",
+              "chat selection persists independently of the default");
+    }
+    call("run", {{"name", "review"}});
+    idle();
+    Check(loadedPath == "/test.gguf", "scheduled review uses the default");
+    {
+        httplib::Response resumed;
+        assistant.Stream({{"id", id}, {"agent", "activity"}, {"prompt", "Resume"}}, resumed);
+        idle();
+        Check(loadedPath == "/other.gguf", "reopened chat uses its last model");
+    }
+    wait = true;
+    started = false;
+    call("run", {{"name", "review"}});
+    for (int i = 0; i < 1000 && !started; ++i)
+        std::this_thread::sleep_for(1ms);
+    call("cancel", {{"key", "schedule/review"}});
+    idle();
+    Check(db.Evaluations(1, 0)[0]["error"] == "Cancelled", "cancel in progress");
+    started = false;
+    call("run", {{"name", "review"}});
+    for (int i = 0; i < 1000 && !started; ++i)
+        std::this_thread::sleep_for(1ms);
+    assistant.Stop();
+    Check(started, "interrupt active inference on shutdown");
+}
+}
+
+int main(int argc, char **argv) try {
+    Storage();
+    Research();
+    MissedSchedules();
+    Scheduler();
+    if (argc > 1) {
+        std::atomic<bool> cancelled = false;
+        ModelOptions options{argv[1], 4096, 6};
+        if (argc > 2) options.gpuLayers = std::stoi(argv[2]);
+        auto model = EmbeddedModel::Load(options, cancelled);
+        Json messages = Json::array({{{"role", "user"}, {"content", "Say only hello."}}});
+        std::string stream;
+        auto reply = model(messages, Json::array(), [&](auto text) { stream += text; }, {});
+        Check(!stream.empty() && stream.contains(reply["content"].get<std::string>()), "streaming");
+        std::cout << stream << std::flush;
+        messages[0]["content"] =
+            "Give a JSON focus evaluation. No information, no evidence, no actions. Keep it short.";
+        auto evaluation = model(
+            messages, Json::array(), [](const auto &) {}, Assistant::EvaluationSchema().dump());
+        Assistant::ValidateEvaluation(Json::parse(evaluation.at("content").get<std::string>()));
+        std::cout << evaluation.dump() << std::endl;
+    }
+    return 0;
+} catch (const std::exception &error) {
+    std::cerr << error.what() << '\n';
+    return 1;
+}

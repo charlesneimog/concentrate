@@ -244,6 +244,32 @@ def test_niri(binary, root, env):
         streams.append(Stream(port))
         call(port, "/api/v1/stream", status=503)
         assert call(port, "/api/v1/dashboard")["recurring"] == []
+        page = call(port, "/")
+        for component in (b'view-tasks', b'view-assistant', b'ai-compose', b'ai-dock', b'session-stats'):
+            assert page.count(b'id="' + component + b'"') == 1, component
+        assert page.index(b'data-view="assistant"') < page.index(b'data-view="tasks"')
+        assert b'<title>Concentrate \xc2\xb7 AI Chat</title>' in page
+        assert b'AssistantView' in call(port, "/views/assistantView.js")
+        base = "/api/v1/ai/"
+        assert call(port, base + "models", {}) == []
+        models = root / "Models"
+        (models / "nested").mkdir(parents=True)
+        for name in ("a.gguf", "nested/b model.GGUF", "Modelfile", "a.gguf.metadata"):
+            (models / name).touch()
+        assert call(port, base + "models", {}) == [
+            {"name": name, "path": str(models / name)} for name in ("a.gguf", "nested/b model.GGUF")
+        ]
+        assert call(port, base + "config", {})["permissions"]["mode"] == "suggest"
+        call(port, base + "config", {}, {"Origin": "https://example.org"}, status=403)
+        call(port, base + "schedule", {"name": "bad"}, status=400)
+        chat = call(port, base + "new", {"title": "Strategy", "agent": "activity"})
+        turn = {**chat, "agent": "activity", "prompt": "Review my morning"}
+        call(port, base + "chat", {**turn, "model": "relative.gguf"}, status=400)
+        call(port, base + "chat", {**turn, "prompt": "API_KEY=test"}, status=400)
+        events = [json.loads(line) for line in call(port, base + "chat", turn).splitlines() if line]
+        assert events[-1]["done"] is False and "GGUF" in events[-2]["error"]
+        assert call(port, base + "messages", chat)[0]["content"] == turn["prompt"]
+        call(port, base + "model", {"path": str(models / "nested/b model.GGUF")})
         call(port, "/api/v1/focus/rules", {"task_title": "Markov chain", "allowed_app_ids": ["editor"]})
         confirmed = stream.wait(lambda frame: frame["behavior"]["confirmed_state"] == "FOCUSED_WORK",
                                 timeout=12)
@@ -328,6 +354,11 @@ def test_hyprland(binary, root, env):
         stream = Stream(port)
         observed = stream.wait(lambda frame: frame.get("current", {}).get("app_id") == "kitty")
         assert observed["current"]["window_id"] == 0x1234
+        assert call(port, "/api/v1/ai/config", {})["model"]["path"] == str(root / "Models/nested/b model.GGUF")
+        history = call(port, "/api/v1/ai/history", {"query": "morning"})
+        assert len(history) == 1 and history[0]["title"] == "Strategy"
+        rows = call(port, "/api/v1/ai/messages", {"id": history[0]["id"]})
+        assert len(rows) == 2 and "GGUF" in rows[-1]["metadata"]["error"]
         stop(service)
     finally:
         if service.poll() is None:
@@ -345,7 +376,7 @@ def main():
         for name in ("WAYLAND_SOCKET", "WAYLAND_DISPLAY", "NIRI_SOCKET", "HYPRLAND_INSTANCE_SIGNATURE"):
             env.pop(name, None)
         env.update(
-            XDG_RUNTIME_DIR=content, XDG_DATA_HOME=str(root / "data"),
+            HOME=content, XDG_RUNTIME_DIR=content, XDG_DATA_HOME=str(root / "data"),
             DBUS_SESSION_BUS_ADDRESS="unix:path=" + str(root / "unused-session"),
             DBUS_SYSTEM_BUS_ADDRESS="unix:path=" + str(root / "unused-system"),
         )

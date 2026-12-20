@@ -27,6 +27,7 @@ class AdaptiveMonitor {
     void Flush(double now, bool checkpoint = false);
     void ApplyConfig(const BehaviorConfig &config, ObservationTime time);
     void Maintain(std::string_view operation, double now);
+    bool Postponed(const std::string &key, double now) const { return m_Decision.Postponed(key, now); }
     ActivityFeedback ActivityRule(const std::string &key) const { return m_Decision.ActivityRule(key); }
     std::int64_t Delivered(const Intervention &intervention);
     bool Feedback(std::int64_t id, FeedbackAction action, double now);

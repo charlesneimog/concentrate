@@ -1,3 +1,4 @@
+import { AssistantView } from "./views/assistantView.js";
 import { StateManager } from "./core/stateManager.js";
 import { TaskView } from "./views/taskView.js";
 import { HistoryManager } from "./modules/history.js";
@@ -22,7 +23,7 @@ class FocusApp {
         this.timerSeconds = 0;
         this.timerInterval = null;
         this.audioContext = null;
-        this.currentView = "tasks";
+        this.currentView = "assistant";
         this.lastPageActive = document.visibilityState === "visible" && document.hasFocus();
         this.anytypeError = null;
         this.amIFocused = false;
@@ -53,6 +54,7 @@ class FocusApp {
         this._anytype = new AnytypeManager(this);
         this._pomodoro = new PomodoroManager(this);
         this._behavior = new BehaviorView();
+        this._assistant = new AssistantView((view) => this.setView(view));
 
         // Legacy behavior: wire pomodoro listeners immediately
         this.initPomodoro();

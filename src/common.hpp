@@ -19,5 +19,7 @@ struct FocusedWindow {
     std::string category;
     WindowStatus status = WindowStatus::IpcUnavailable;
 
+    std::int64_t process_id = -1;
+
     bool operator==(const FocusedWindow &) const = default;
 };

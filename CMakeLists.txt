@@ -1,5 +1,8 @@
-cmake_minimum_required(VERSION 3.21)
-project(concentrate VERSION 0.1.0 LANGUAGES C CXX)
+cmake_minimum_required(VERSION 3.24)
+project(
+    concentrate
+    VERSION 0.1.0
+    LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -22,7 +25,8 @@ include(${CPM_FILE})
 # ╰──────────────────────────────────────╯
 find_package(SQLite3 REQUIRED)
 find_package(PkgConfig REQUIRED)
-set(HTTPLIB_USE_ZSTD_IF_AVAILABLE OFF)
+find_package(LibXml2 REQUIRED)
+find_package(OpenSSL 3 REQUIRED)
 
 pkg_check_modules(PC_DBUS REQUIRED dbus-1)
 pkg_check_modules(WAYLAND_CLIENT REQUIRED IMPORTED_TARGET wayland-client)
@@ -40,8 +44,39 @@ add_custom_command(
     COMMAND "${WAYLAND_SCANNER}" private-code "${IDLE_PROTOCOL}" "${IDLE_PROTOCOL_SOURCE}"
     DEPENDS "${IDLE_PROTOCOL}"
     VERBATIM)
-cpmaddpackage("gh:yhirose/cpp-httplib@0.30.1")
-cpmaddpackage("gh:nlohmann/json@3.11.3")
+# Share llama.cpp's HTTP and JSON dependencies to avoid conflicting ABIs.
+include(FetchContent)
+option(GGML_VULKAN "Enable Vulkan acceleration" ON)
+set(BUILD_SHARED_LIBS OFF)
+set(LLAMA_BUILD_COMMON ON)
+set(LLAMA_SUBPROCESS OFF)
+foreach(component TESTS EXAMPLES TOOLS SERVER APP UI)
+    set(LLAMA_BUILD_${component} OFF)
+endforeach()
+FetchContent_Declare(
+    SPIRV-Headers
+    URL https://codeload.github.com/KhronosGroup/SPIRV-Headers/tar.gz/04fd3caa1e8267e4d95c806cad901181728e1006
+    URL_HASH SHA256=392f4801409aad9c4f1b77745f179952fd6264e4c8bd0fc1bc45dfa6807bf6d0
+    OVERRIDE_FIND_PACKAGE)
+
+# Pinned master revision with build-time Vulkan shaders and the Qwen tool parser.
+cpmaddpackage(
+    NAME
+    llama_cpp
+    URL
+    https://codeload.github.com/ggml-org/llama.cpp/tar.gz/6f5774124ce763d9d8bd6dc31a5e6dc5fb17df60
+    URL_HASH
+    SHA256=b722edde881fbc4aaa290d8b41938b32a70f43b71968b649fd0436539dea8d6e
+    EXCLUDE_FROM_ALL
+    YES)
+
+# These archives contain prebuilt browser scripts. No package manager runs at build time.
+FetchContent_Declare(
+    markdown
+    URL https://registry.npmjs.org/markdown-it/-/markdown-it-15.1.1.tgz
+    URL_HASH SHA256=bf4a4bb6e1f38ee8fc65e9f0b39d38a81e688c8892afef094cfab8c919758781)
+FetchContent_MakeAvailable(markdown)
+set(MARKDOWN_JS "${markdown_SOURCE_DIR}/dist/browser/markdown-it.umd.min.js")
 cpmaddpackage("gh:gabime/spdlog@1.17.0")
 
 # ╭──────────────────────────────────────╮
@@ -51,15 +86,25 @@ pkg_check_modules(PC_LIBSECRET REQUIRED libsecret-1)
 include_directories(${PC_LIBSECRET_INCLUDE_DIRS})
 link_directories(${PC_LIBSECRET_LIBRARY_DIRS})
 add_definitions(${PC_LIBSECRET_CFLAGS_OTHER})
-add_definitions("-DCPPHTTPLIB_THREAD_POOL_COUNT=2")
 
 # ╭──────────────────────────────────────╮
 # │       concentrate executable        │
 # ╰──────────────────────────────────────╯
-add_library(concentrate_core STATIC
+add_library(
+    concentrate_core STATIC
+    src/agent.cpp
+    src/anytype_tools.cpp
+    src/web.cpp
+    src/http.cpp
+    src/embedded.cpp
     src/context_analyzer.cpp
     src/behavior.cpp
     src/behavior_store.cpp
+    src/assistant_store.cpp
+    src/assistant.cpp
+    src/assistant_tools.cpp
+    src/focus_rules.cpp
+    src/schedule.cpp
     src/markov.cpp
     src/semimarkov.cpp
     src/decision.cpp
@@ -76,13 +121,8 @@ add_library(concentrate_core STATIC
     src/json.cpp
     src/sqlite.cpp)
 
-add_executable(concentrate
-    src/main.cpp
-    src/concentrate.cpp
-    src/server.cpp
-    src/live_updates.cpp
-    src/hydration.cpp
-    src/tray.cpp)
+add_executable(concentrate src/main.cpp src/concentrate.cpp src/server.cpp src/live_updates.cpp src/hydration.cpp
+                           src/tray.cpp)
 
 # Find tailwindcss executable
 find_program(TAILWINDCSS_EXECUTABLE tailwindcss)
@@ -121,18 +161,22 @@ add_custom_target(
     webfiles
     COMMAND ${CMAKE_COMMAND} -E copy_if_different ${WEBUI_INDEX} $<TARGET_FILE_DIR:concentrate>/index.html
     COMMAND ${CMAKE_COMMAND} -E copy_if_different ${WEBUI_ASSETS_DIR}/main.js $<TARGET_FILE_DIR:concentrate>/main.js
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_SOURCE_DIR}/resources/favicon.svg $<TARGET_FILE_DIR:concentrate>/favicon.svg
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_SOURCE_DIR}/resources/favicon.svg
+            $<TARGET_FILE_DIR:concentrate>/favicon.svg
     COMMAND ${CMAKE_COMMAND} -E copy_directory ${WEBUI_ASSETS_DIR}/core $<TARGET_FILE_DIR:concentrate>/core
     COMMAND ${CMAKE_COMMAND} -E copy_directory ${WEBUI_ASSETS_DIR}/modules $<TARGET_FILE_DIR:concentrate>/modules
     COMMAND ${CMAKE_COMMAND} -E copy_directory ${WEBUI_ASSETS_DIR}/views $<TARGET_FILE_DIR:concentrate>/views
     COMMAND ${CMAKE_COMMAND} -E copy_directory ${WEBUI_ASSETS_DIR}/utils $<TARGET_FILE_DIR:concentrate>/utils
     COMMAND ${CMAKE_COMMAND} -E copy_directory ${WEBUI_ASSETS_DIR}/api $<TARGET_FILE_DIR:concentrate>/api
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${MARKDOWN_JS} $<TARGET_FILE_DIR:concentrate>/markdown.js
     COMMENT "Copying webfiles")
 
 add_dependencies(concentrate webfiles tailwindcss)
 
-target_include_directories(concentrate_core PUBLIC src ${PC_DBUS_INCLUDE_DIRS}
-                                                          PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
+target_include_directories(
+    concentrate_core
+    PUBLIC src ${PC_DBUS_INCLUDE_DIRS} ${llama_cpp_SOURCE_DIR}/vendor/cpp-httplib
+    PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
 target_link_directories(concentrate_core PUBLIC ${PC_DBUS_LIBRARY_DIRS})
 target_compile_options(concentrate_core PRIVATE ${PC_DBUS_CFLAGS_OTHER})
 if(TARGET SQLite3::SQLite3)
@@ -140,42 +184,50 @@ if(TARGET SQLite3::SQLite3)
 else()
     set(CONCENTRATE_SQLITE_TARGET SQLite::SQLite3)
 endif()
-target_link_libraries(concentrate_core PUBLIC httplib::httplib nlohmann_json::nlohmann_json
-    ${CONCENTRATE_SQLITE_TARGET} PkgConfig::WAYLAND_CLIENT spdlog
-    ${PC_LIBSECRET_LIBRARIES} ${PC_DBUS_LIBRARIES})
+target_link_libraries(
+    concentrate_core
+    PRIVATE llama-common LibXml2::LibXml2
+    PUBLIC cpp-httplib
+           vendor::nlohmann
+           ${CONCENTRATE_SQLITE_TARGET}
+           PkgConfig::WAYLAND_CLIENT
+           spdlog
+           ${PC_LIBSECRET_LIBRARIES}
+           ${PC_DBUS_LIBRARIES})
 target_link_libraries(concentrate PRIVATE concentrate_core)
 target_compile_definitions(concentrate PRIVATE CONCENTRATE_VERSION="v${PROJECT_VERSION}")
 
 include(CTest)
 if(BUILD_TESTING)
+    add_executable(assistant-tests tests/assistant_test.cpp)
+    target_link_libraries(assistant-tests PRIVATE concentrate_core)
+    add_test(NAME concentrate-assistant COMMAND assistant-tests)
     add_executable(concentrate-tests tests/behavior_test.cpp tests/anytype_test.cpp tests/semimarkov_test.cpp)
     target_link_libraries(concentrate-tests PRIVATE concentrate_core)
     add_test(NAME concentrate-unit COMMAND concentrate-tests)
     find_package(Python3 COMPONENTS Interpreter)
     if(Python3_Interpreter_FOUND)
-        add_test(NAME concentrate-service
-            COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/service_test.py $<TARGET_FILE:concentrate>)
+        add_test(NAME concentrate-service COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/service_test.py
+                                                  $<TARGET_FILE:concentrate>)
         set_tests_properties(concentrate-service PROPERTIES TIMEOUT 60)
     endif()
 endif()
 
 install(TARGETS concentrate RUNTIME DESTINATION bin)
-
 install(
-    FILES ${WEBUI_INDEX}
-        ${WEBUI_ASSETS_DIR}/main.js
-          ${CMAKE_SOURCE_DIR}/resources/favicon.svg
-          ${CMAKE_BINARY_DIR}/style.css
-    DESTINATION share/concentrate)
-
+    FILES ${MARKDOWN_JS}
+    DESTINATION share/concentrate
+    RENAME markdown.js)
 install(
-    DIRECTORY ${WEBUI_ASSETS_DIR}/core
-              ${WEBUI_ASSETS_DIR}/modules
-              ${WEBUI_ASSETS_DIR}/views
-              ${WEBUI_ASSETS_DIR}/utils
-              ${WEBUI_ASSETS_DIR}/api
-    DESTINATION share/concentrate)
+    FILES ${markdown_SOURCE_DIR}/LICENSE
+    DESTINATION share/concentrate
+    RENAME markdown.LICENSE)
 
+install(FILES ${WEBUI_INDEX} ${WEBUI_ASSETS_DIR}/main.js ${CMAKE_SOURCE_DIR}/resources/favicon.svg
+              ${CMAKE_BINARY_DIR}/style.css DESTINATION share/concentrate)
+
+install(DIRECTORY ${WEBUI_ASSETS_DIR}/core ${WEBUI_ASSETS_DIR}/modules ${WEBUI_ASSETS_DIR}/views
+                  ${WEBUI_ASSETS_DIR}/utils ${WEBUI_ASSETS_DIR}/api DESTINATION share/concentrate)
 
 # Linux desktop integration
 install(FILES ${CMAKE_SOURCE_DIR}/resources/concentrate.desktop DESTINATION share/applications)

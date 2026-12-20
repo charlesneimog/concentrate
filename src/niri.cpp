@@ -128,11 +128,22 @@ bool NiriIPC::SendAll(int fd, const void *data, std::size_t size) {
 // ─────────────────────────────────────
 std::optional<nlohmann::json> NiriIPC::SendEnumRequest(const std::string &enum_name,
                                                      std::chrono::milliseconds timeout) {
+    return Query(enum_name, timeout);
+}
+
+bool NiriIPC::WindowAction(bool close, std::int64_t id) {
+    auto response = Query({{"Action", {{close ? "CloseWindow" : "FocusWindow", {{"id", id}}}}}},
+                          std::chrono::milliseconds(250));
+    return response && response->contains("Ok");
+}
+
+std::optional<nlohmann::json> NiriIPC::Query(const nlohmann::json &message,
+                                             std::chrono::milliseconds timeout) {
     if (!ConnectQuery()) {
         return std::nullopt;
     }
 
-    const std::string request = "\"" + enum_name + "\"\n";
+    const std::string request = message.dump() + "\n";
     if (!SendAll(m_QueryFd, request.data(), request.size())) {
         spdlog::warn("Failed to send niri IPC request");
         DisconnectQuery();

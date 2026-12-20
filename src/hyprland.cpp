@@ -248,6 +248,7 @@ HyprlandIPC::SendJsonRequest(const std::string &rq, std::chrono::milliseconds ti
         return std::nullopt;
     }
 
+    if (rq.starts_with("dispatch ")) return response == "ok" || response == "ok\n";
     try {
         return nlohmann::json::parse(response);
     } catch (const std::exception &e) {
@@ -257,6 +258,12 @@ HyprlandIPC::SendJsonRequest(const std::string &rq, std::chrono::milliseconds ti
 }
 
 // ─────────────────────────────────────
+bool HyprlandIPC::WindowAction(bool close, std::int64_t id) const {
+    const auto command = fmt::format("dispatch {} address:0x{:x}",
+                                     close ? "closewindow" : "focuswindow", id);
+    return SendJsonRequest(command, std::chrono::milliseconds(250)) == true;
+}
+
 FocusedWindow HyprlandIPC::GetFocusedWindow() const {
     FocusedWindow window;
     const auto response = SendJsonRequest("activewindow");
@@ -269,6 +276,8 @@ FocusedWindow HyprlandIPC::GetFocusedWindow() const {
         if (auto it = response->find(field); it != response->end() && it->is_string())
             (field[0] == 'c' ? window.app_id : window.title) = it->get<std::string>();
     }
+    if (auto it = response->find("pid"); it != response->end() && it->is_number_integer())
+        window.process_id = it->get<std::int64_t>();
     if (auto it = response->find("address"); it != response->end() && it->is_string()) {
         const auto &address = it->get_ref<const std::string &>();
         if (address.starts_with("0x"))

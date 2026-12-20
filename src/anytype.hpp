@@ -13,6 +13,8 @@
 
 #include "secrets.hpp"
 
+struct Registry;
+
 class AnytypeError : public std::runtime_error {
   public:
     AnytypeError(int status, const std::string &message)
@@ -38,6 +40,10 @@ class Anytype {
     void SetDefaultSpace(const std::string &spaceId);
     void Configure(const std::string &apiKey, const std::string &spaceId);
 
+    std::string ExportExchange(const std::string &space, const std::string &title,
+                               const std::string &object, const std::string &markdown,
+                               const std::string &replay);
+    void RegisterTools(Registry &registry, std::function<void()> check = {});
     nlohmann::json GetSpaces();
     nlohmann::json GetTasks(bool refresh = false);
     nlohmann::json GetCategoriesOfTasks();
@@ -47,7 +53,8 @@ class Anytype {
     using Json = nlohmann::json;
     using Options = std::unordered_map<std::string, Json>;
 
-    Json Request(const std::string &path, const std::string &key, const Json *body = nullptr);
+    Json Request(const std::string &path, const std::string &key, const Json *body = nullptr,
+                 const std::string &replay = {}, bool patch = false);
     Json ReadPages(const std::string &path, const std::string &key, const Json *body = nullptr);
     Json ValidateKey(const std::string &key);
     std::string SpacePath(const std::string &key, const std::string &space);

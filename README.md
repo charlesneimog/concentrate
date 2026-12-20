@@ -17,6 +17,8 @@ Concentrate is a Linux background service that estimates behavioral states from 
 
 ## Features
 
+- Streams local GGUF chat beside Focus Session with searchable history and native activity and task tools
+- Runs scheduled focus checks, planning and reviews with configurable permissions and an action log
 - Tracks task alignment and learns behavioral transitions and durations locally
 - Daily activities and recurring tasks with categories
 - Anytype integration for tasks and allowed apps/titles
@@ -28,10 +30,12 @@ Concentrate is a Linux background service that estimates behavioral states from 
 ## Requirements
 
 - Linux with Niri or Hyprland on Wayland
-- CMake 3.21+
+- CMake 3.24+
 - C++23 compiler
 - pkg-config
-- SQLite3
+- SQLite3 with optional FTS5
+- libxml2 and OpenSSL 3 development packages
+- Optional Vulkan headers, loader, glslc and a compatible driver
 - libsecret-1
 - dbus-1
 - wayland-client, wayland-protocols and wayland-scanner
@@ -41,7 +45,7 @@ Concentrate is a Linux background service that estimates behavioral states from 
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build -j
+cmake --build build --parallel 3
 cmake --install build
 ```
 
@@ -58,6 +62,20 @@ Optional logging flags:
 - `--logoff` (default)
 
 The server listens by default on http://localhost:7079. Use `--port` to change it.
+
+## Local assistant
+
+Open [Concentrate](http://localhost:7079/) to start in **AI Chat**.
+Select a model, enter the absolute path to a local GGUF with a chat template and save.
+**Chat History** reopens conversations. **Manage** opens agents, schedules,
+evaluations, rules, model settings and permissions. Choose **Tasks View** for
+Focus Session alongside the same conversation.
+Concentrate runs the model itself. No second server or model download is required
+if you already have a compatible GGUF.
+
+The default **Suggest** mode requires approval for new restrictions. Automatic closing
+starts disabled. See the [assistant guide](docs/assistant.md) for setup, Vulkan,
+migration, data handling and enforcement limits.
 
 ## Behavior dashboard
 
@@ -89,10 +107,11 @@ To load it for development:
 
 Temporary add-ons are removed when Firefox restarts. For a permanent installation
 in standard Firefox, this extension must be signed by Mozilla. Allow it in private
-windows through `about:addons` if blocking is also wanted there. The Chrome
-extension currently tracks focus only.
+windows through `about:addons` if blocking is also wanted there. Reload the Chrome or Firefox extension to use dashboard site restrictions.
+Both switch to the local dashboard while preserving the restricted tab. The fixed Firefox
+block list remains independent of these rules.
 
-Run the Firefox blocking checks with `node --test browser-extension/tests/blocker.test.cjs`.
+Run the extension checks with `node --test browser-extension/tests/*.cjs`.
 
 ## Install
 
@@ -104,7 +123,7 @@ cmake --install build
 ## Data and secrets
 
 - SQLite database: `~/.local/share/concentrate/data.sqlite`
-- Secrets are stored in the default libsecret keyring under the schema `io.Concentrate.Secret`
+- Secrets are stored in the default libsecret keyring under `io.Concentrate.Secret`. The assistant also supports the existing `io.myownai.Anytype` keyring entries.
 
 ## External services
 

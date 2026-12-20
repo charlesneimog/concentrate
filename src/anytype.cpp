@@ -66,7 +66,11 @@ std::string BlockMarkdown(const Json &blocks) {
 // ─────────────────────────────────────
 Anytype::Anytype(const std::string &endpoint, LoadSecret load, SaveSecret save)
     : m_Load(std::move(load)), m_Save(std::move(save)), m_Client(endpoint) {
-    if (!m_Load) m_Load = [this](const std::string &key) { return m_Secrets.LoadSecret(key); };
+    if (!m_Load) m_Load = [this](const std::string &key) {
+        auto value = m_Secrets.LoadSecret(key);
+        if (value.empty() && key == "api_key") return Secrets::ResearchKey("anytype-local");
+        return value;
+    };
     if (!m_Save)
         m_Save = [this](const std::string &key, const std::string &value) {
             return m_Secrets.SaveSecret(key, value);
@@ -79,16 +83,18 @@ Anytype::Anytype(const std::string &endpoint, LoadSecret load, SaveSecret save)
 }
 
 // ─────────────────────────────────────
-Json Anytype::Request(const std::string &path, const std::string &key, const Json *body) {
+Json Anytype::Request(const std::string &path, const std::string &key, const Json *body,
+                      const std::string &replay, bool patch) {
     httplib::Headers headers{{"Accept", "application/json"}};
     if (!key.empty()) headers.emplace("Authorization", "Bearer " + key);
+    if (!replay.empty()) headers.emplace("Idempotency-Key", replay);
     std::string response;
     const auto receive = [&](const char *data, size_t bytes) {
         if (bytes > 12 * 1024 * 1024 - response.size()) return false;
         response.append(data, bytes);
         return true;
     };
-    const auto result = body
+    const auto result = patch ? m_Client.Patch(path, headers, body->dump(), "application/json", receive) : body
         ? m_Client.Post(path, headers, body->dump(), "application/json", receive)
         : m_Client.Get(path, headers, receive);
     if (!result) throw AnytypeError(503, "Anytype is unavailable at its local API.");
@@ -419,4 +425,44 @@ Json Anytype::NormalizeTask(const Json &object, const Options &options) {
         {"allowed_titles", ExtractArray(PropertyByKey(properties, "app_title"))},
         {"project", project},
     };
+}
+
+// Export is a dashboard action. No write capability is registered with the model.
+std::string Anytype::ExportExchange(const std::string &space, const std::string &title,
+                                    const std::string &object, const std::string &markdown,
+                                    const std::string &replay) {
+    std::lock_guard lock(m_Mutex);
+    if (space != GetSpaceID()) throw AnytypeError(409, "The selected Anytype space changed.");
+    const auto key = m_Load("api_key");
+    const auto path = SpacePath(key, space);
+    const auto &grant = m_Identity.at("grant");
+    auto permission = grant.value("permission", "");
+    for (const auto &row : Field(grant, "spaces"))
+        if (Field(row, "id") == space && permission != "read")
+            permission = row.value("permission", permission);
+    if (permission != "readwrite")
+        throw AnytypeError(403, "Saving a conversation requires write access to this space.");
+    if (!object.empty()) {
+        const Json append = {{"op", "insert_blocks"}, {"markdown", markdown}};
+        const Json body = {{"ops", Json::array({append})}};
+        const auto result = Request(path + "/objects/" + PathPart(object), key, &body, replay, true);
+        if (result.value("etag", "").empty())
+            throw AnytypeError(502, "Anytype did not confirm the update.");
+        return object;
+    }
+    std::string type;
+    const auto types = ReadPages(path + "/types", key);
+    for (const auto &row : GetAnytypeObjects(types)) {
+        const auto name = row.value("name", "");
+        if (name == "AI" || name == "Ai" || name == "ai" || name == "aI") {
+            type = row.at("key").get<std::string>();
+            break;
+        }
+    }
+    if (type.empty()) {
+        const Json body = {{"name", "AI"}, {"layout", "basic"}};
+        type = Request(path + "/types", key, &body, replay + "-type").at("key").get<std::string>();
+    }
+    const Json body = {{"type", type}, {"name", title}, {"markdown", markdown}};
+    return PathPart(Request(path + "/objects", key, &body, replay).at("id").get<std::string>());
 }

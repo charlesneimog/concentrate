@@ -1,6 +1,7 @@
 #include "window.hpp"
 
 #include <spdlog/spdlog.h>
+#include <unistd.h>
 
 // ─────────────────────────────────────
 Window::Window() {
@@ -38,6 +39,23 @@ FocusedWindow Window::GetFocusedWindow() {
         break;
     }
     return {};
+}
+
+bool Window::WindowAction(const FocusedWindow &expected, bool close, std::int64_t id) {
+    if (id < 0 || !expected.valid || (close && expected.window_id != id) ||
+        GetFocusedWindow() != expected) return false;
+    if (close) {
+        // A client may set its own app ID. Verify the compositor PID as well.
+        if (expected.process_id <= 1 || expected.process_id == getpid() ||
+            (expected.app_id != "mpv" && expected.app_id != "imv")) return false;
+        std::error_code error;
+        const auto executable = std::filesystem::read_symlink(
+            "/proc/" + std::to_string(expected.process_id) + "/exe", error);
+        if (error || executable != std::filesystem::path("/usr/bin") / expected.app_id) return false;
+    }
+    if (m_WM == NIRI) return m_Niri.WindowAction(close, id);
+    if (m_WM == HYPRLAND) return m_Hypr.WindowAction(close, id);
+    return false;
 }
 
 bool Window::StartEventStream(const std::function<void()> &on_relevant_event,
@@ -148,6 +166,9 @@ FocusedWindow Window::GetNiriFocusedWindow() {
     if (fw.contains("id") && fw["id"].is_number_integer()) {
         focus.window_id = fw["id"].get<std::int64_t>();
     }
+
+    if (fw.contains("pid") && fw["pid"].is_number_integer())
+        focus.process_id = fw["pid"].get<std::int64_t>();
 
     if (fw.contains("title") && fw["title"].is_string()) {
         focus.title = fw["title"].get<std::string>();
