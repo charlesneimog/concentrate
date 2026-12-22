@@ -28,8 +28,13 @@ Json GetValue(sqlite3 *db, std::string_view key) {
 void WriteIntervals(sqlite3 *db, const std::vector<BehaviorInterval> &intervals) {
     if (intervals.empty()) return;
     Statement insert(db, "INSERT INTO behavior_observations"
-        "(start,end,state,app,subject,project,category,task,relevance,pomodoro) VALUES(?,?,?,?,?,?,?,?,?,?) "
+        "(start,end,state,app,subject,project,category,task,relevance,pomodoro,route) VALUES(?,?,?,?,?,?,?,?,?,?,?) "
         "ON CONFLICT(start) DO UPDATE SET end=MAX(end,excluded.end)");
+    Statement follow(db, R"sql(
+        UPDATE browser_interventions SET following=COALESCE(following,?1),
+            returned_at=CASE WHEN ?2 AND task<>'' AND task=?3 THEN ?4 ELSE returned_at END
+        WHERE at BETWEEN ?4-900 AND ?4 AND returned_at IS NULL AND domain<>?1
+    )sql");
     for (const auto &i : intervals) {
         if (i.end <= i.start) continue;
         insert.Bind(1, i.start);
@@ -42,7 +47,15 @@ void WriteIntervals(sqlite3 *db, const std::vector<BehaviorInterval> &intervals)
         insert.Bind(8, i.activity.task);
         insert.Bind(9, i.activity.relevance);
         insert.Bind(10, static_cast<int>(i.pomodoro));
+        insert.Bind(11, i.activity.route);
         insert.Write();
+        if (!i.activity.app.empty() && i.state != BehaviorState::IDLE && i.state != BehaviorState::BREAK) {
+            follow.Bind(1, i.activity.subject.empty() ? i.activity.app : i.activity.subject);
+            follow.Bind(2, int(i.activity.relevance >= .7 && i.end - i.start >= 10 && !i.activity.ignored));
+            follow.Bind(3, i.activity.task);
+            follow.Bind(4, i.start);
+            follow.Write();
+        }
     }
 }
 
@@ -238,7 +251,18 @@ void SQLite::MigrateBehavior() {
             intervention_id INTEGER PRIMARY KEY REFERENCES intervention_log(id) ON DELETE CASCADE,
             action INTEGER NOT NULL, at REAL NOT NULL);
         CREATE INDEX IF NOT EXISTS intervention_feedback_at ON intervention_feedback(at);
+        CREATE TABLE IF NOT EXISTS browser_interventions(
+            id TEXT PRIMARY KEY, at REAL NOT NULL, domain TEXT NOT NULL, route TEXT NOT NULL,
+            level INTEGER NOT NULL, task TEXT NOT NULL, reason TEXT NOT NULL, intention TEXT NOT NULL,
+            abandoned INTEGER NOT NULL, granted_seconds INTEGER NOT NULL, overridden INTEGER NOT NULL,
+            evaluation INTEGER, following TEXT, returned_at REAL, feedback TEXT NOT NULL DEFAULT '');
+        CREATE INDEX IF NOT EXISTS browser_interventions_at ON browser_interventions(at);
+        CREATE TABLE IF NOT EXISTS task_evidence(
+            space TEXT NOT NULL, task TEXT NOT NULL, title TEXT NOT NULL, done INTEGER NOT NULL,
+            observed REAL NOT NULL, PRIMARY KEY(space,task));
     )sql");
+    if (!hasColumn("PRAGMA table_info(behavior_observations)", "route"))
+        Exec(m_Db, "ALTER TABLE behavior_observations ADD COLUMN route TEXT NOT NULL DEFAULT ''");
     const auto version = GetValue(m_Db, "schema_version");
     if (!version.is_number_integer() || version.get<int>() < 2) {
         Exec(m_Db, R"sql(
@@ -434,7 +458,8 @@ void SQLite::ClearLearnedBehavior() {
     Transaction transaction(m_Db);
     Exec(m_Db, "DELETE FROM behavior_observations; DELETE FROM behavior_transitions;"
                "DELETE FROM markov_models; DELETE FROM behavior_durations; DELETE FROM duration_histograms;"
-               "DELETE FROM intervention_log; DELETE FROM behavior_settings WHERE key IN"
+               "DELETE FROM intervention_log; DELETE FROM browser_interventions; DELETE FROM task_evidence;"
+               "DELETE FROM behavior_settings WHERE key IN"
                "('baselines','task_cache','model_since','model_dirty','duration_dirty');");
     transaction.Commit();
     // Also discard the old WAL frames when no other process is reading.
@@ -459,6 +484,12 @@ bool SQLite::PruneBehavior(double before) {
     Statement interventions(m_Db, "DELETE FROM intervention_log WHERE at<?");
     interventions.Bind(1, before);
     interventions.Write();
+    for (const auto *sql : {"DELETE FROM browser_interventions WHERE at<?",
+                            "DELETE FROM task_evidence WHERE observed<?"}) {
+        Statement prune(m_Db, sql);
+        prune.Bind(1, before);
+        prune.Write();
+    }
     transaction.Commit();
     return changed;
 }
@@ -539,18 +570,19 @@ Json SQLite::BehaviorHistory(int days) {
     std::vector<double> starts;
     for (int day = days - 1; day >= 0; --day) starts.push_back(GetLocalDayStartEpoch(day));
     const double now = static_cast<double>(std::time(nullptr));
-    std::lock_guard lock(m_DbMutex);
     Json timeline = Json::array(), interventions = Json::array(), daily = Json::array();
     std::array<double, kBehaviorStates> weekly{};
     const double weekStart = GetLocalDayStartEpoch(6);
+    auto progress = Accountability(weekStart, now + 1);
+    std::lock_guard lock(m_DbMutex);
     {
-        Statement query(m_Db, "SELECT start,end,state,app,subject,project,category,relevance "
+        Statement query(m_Db, "SELECT start,end,state,app,subject,project,category,relevance,route "
             "FROM behavior_observations WHERE end>? ORDER BY start DESC LIMIT 400");
         query.Bind(1, starts.front());
         while (query.Row()) timeline.push_back({{"start", query.Number(0)}, {"end", query.Number(1)},
             {"state", kBehaviorNames[static_cast<size_t>(ReadState(query.Integer(2)))]},
             {"app", query.Text(3)}, {"subject", query.Text(4)}, {"project", query.Text(5)},
-            {"category", query.Text(6)}, {"relevance", query.Number(7)}});
+            {"category", query.Text(6)}, {"relevance", query.Number(7)}, {"route", query.Text(8)}});
         std::reverse(timeline.begin(), timeline.end());
     }
     {
@@ -588,6 +620,6 @@ Json SQLite::BehaviorHistory(int days) {
         query.Bind(1, starts.front());
         while (query.Row()) effectiveness[query.Text(0)] = query.Integer(1);
     }
-    return {{"timeline", timeline}, {"daily", daily}, {"week", weekly},
+    return {{"timeline", timeline}, {"daily", daily}, {"week", weekly}, {"progress", progress},
             {"interventions", interventions}, {"outcomes", effectiveness}};
 }

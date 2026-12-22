@@ -30,6 +30,7 @@ jobs:
             pkg-config \
             libzstd-dev \
             libxml2-dev \
+            libical-dev \
             libssl-dev \
             libsqlite3-dev \
             libdbus-1-dev \

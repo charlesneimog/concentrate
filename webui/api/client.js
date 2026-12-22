@@ -159,7 +159,8 @@ export async function setCurrentTaskOnServer(taskId) {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ id: taskId }),
     });
-    return res;
+    if (!res.ok) throw new Error("Could not select this task.");
+    return res.json();
 }
 
 // ─────────────────────────────────────

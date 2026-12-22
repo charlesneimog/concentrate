@@ -2,6 +2,7 @@
 
 #include "agent.hpp"
 #include "anytype.hpp"
+#include "calendar.hpp"
 #include "sqlite.hpp"
 
 #include <condition_variable>
@@ -16,7 +17,7 @@ class Assistant {
     using WindowAction = std::function<bool(bool close, std::int64_t id)>;
 
     Assistant(SQLite &db, Anytype &anytype, std::function<void()> wake,
-              Loader load = EmbeddedModel::Load);
+              Loader load = EmbeddedModel::Load, Agenda::Calendar::Services calendar = {});
     ~Assistant();
     void Stop();
     Json Request(const std::string &action, const Json &body);
@@ -25,6 +26,7 @@ class Assistant {
                  const std::function<void(const std::string &)> &notify);
     void PauseMonitoring();
     bool WebsiteRule(const std::string &domain, bool confirm);
+    Json BrowserContext(const std::string &domain, const std::string &route);
 
     static Json EvaluationSchema();
     static void ValidateEvaluation(const Json &data);
@@ -73,6 +75,7 @@ class Assistant {
     std::mutex m_Mutex;
     std::condition_variable_any m_Changed;
     Json m_Config;
+    Agenda::Calendar m_Calendar;
     Json m_Schedules;
     Json m_Rules;
     Json m_Current = Json::object();

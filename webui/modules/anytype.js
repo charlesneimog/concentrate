@@ -100,7 +100,7 @@ export class AnytypeManager {
             warning.textContent = "Anytype API is not configured. Open settings to connect.";
             warning.classList.remove("hidden");
         } else {
-            const message = this.liveSnapshot?.task_error || this.anytypeError || "";
+            const message = this.taskSelectionError || this.liveSnapshot?.task_error || this.anytypeError || "";
             warning.textContent = message;
             warning.classList.toggle("hidden", !message);
         }

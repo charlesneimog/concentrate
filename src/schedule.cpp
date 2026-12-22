@@ -161,9 +161,9 @@ void Assistant::QueueSchedule(const std::string &name) {
 Json Assistant::EvaluationSchema() {
     const auto target = Choice({"application", "website", "window"});
     const auto evidence =
-        Object({{"application", Registry::StringArg(240)},
-                {"duration_seconds", {{"type", "integer"}, {"minimum", 0}, {"maximum", 604800}}},
-                {"reason", Registry::StringArg(500)}});
+        Object({{"activity", Registry::StringArg(240)},
+                {"duration_minutes", {{"type", "number"}, {"minimum", 0}, {"maximum", 10080}}},
+                {"relationship_to_priority", Registry::StringArg(180)}});
     const auto reminder =
         Object({{"type", Choice({"notify"})}, {"message", Registry::StringArg(400)}});
     const auto rule = Object({{"type", Choice({"propose_rule", "create_rule"})},
@@ -176,6 +176,9 @@ Json Assistant::EvaluationSchema() {
                                {"reason", Registry::StringArg(400)}});
     return Object({{"status", Choice({"productive", "partially_productive", "distracted",
                                       "intentional_break", "idle", "insufficient_information"})},
+                   {"plan_alignment", Choice({"on_plan","partially_on_plan","off_plan","intentional_break","insufficient_information"})},
+                   {"progress", Registry::StringArg(500)},
+                   {"recommendation", Registry::StringArg(500)},
                    {"confidence", {{"type", "number"}, {"minimum", 0}, {"maximum", 1}}},
                    {"summary", Registry::StringArg(2000)},
                    {"current_priority", Registry::StringArg(500)},
@@ -306,6 +309,7 @@ void Assistant::Visibility(const Json &schedule, const Json &config) {
                     for (const auto &entry : plan.at("executed")) {
                         CheckCancelled();
                         auto task = m_Anytype.GetPage(entry.at("id"));
+                        m_Db.ObserveTask(space,task);
                         context["plan_status_now"].push_back({{"title", task["title"]},
                                                               {"done", task["done"]}});
                     }
@@ -314,7 +318,10 @@ void Assistant::Visibility(const Json &schedule, const Json &config) {
                 context["task_warning"] = "Anytype data unavailable or incomplete.";
             }
             CheckCancelled();
-            Json fields = {{"summary", Registry::StringArg(1600)},
+            Json fields = {{"plan_alignment", EvaluationSchema()["properties"]["plan_alignment"]},
+                           {"progress", Registry::StringArg(500)},
+                           {"recommendation", Registry::StringArg(500)},
+                           {"summary", Registry::StringArg(1600)},
                            {"current_priority", Registry::StringArg(360)}};
             if (planning) {
                 fields["tasks"] = {{"type", "array"}, {"minItems", 1}, {"maxItems", 3},
@@ -322,6 +329,7 @@ void Assistant::Visibility(const Json &schedule, const Json &config) {
             }
             const auto instructions = agent.at("prompt").get<std::string>() + "\n" +
                 schedule.at("objective").get<std::string>() +
+                " Compare intended and observed work, alignment, confirmed progress, uncertainties and one next action. Never infer completion from usage." +
                 (planning ?
                     " Give one to three concrete tasks achievable today to improve professional "
                     "visibility. Prefer work already underway: prepare a usable demo, improve a "
@@ -343,6 +351,7 @@ void Assistant::Visibility(const Json &schedule, const Json &config) {
                 }
             }
             record.update(data);
+            record["ai_assessed"] = true;
             record["status"] = planning ? "planned" : "reviewed";
             record["evidence"] = context["activity"]["applications"];
             // Save the exact task list before any write. A retry resumes at the first
@@ -400,8 +409,9 @@ void Assistant::Evaluate(const Job &job, const Json &config) {
                    {"from", start},
                    {"to", end},
                    {"model", config["model"]["path"]},
-                   {"status", "insufficient_information"},
-                   {"summary", "No relevant activity recorded."},
+                   {"ai_assessed", false},
+                   {"status", "not_assessed"},
+                   {"summary", "AI assessment unavailable."},
                    {"evidence", Json::array()},
                    {"actions", Json::array()}};
     auto executed = Json::array();
@@ -410,6 +420,7 @@ void Assistant::Evaluate(const Job &job, const Json &config) {
         CheckCancelled();
         const bool automatic = schedule.value("automatic", false);
         if (automatic && schedule["kind"] == "interval" && !WorkingHours(schedule)) {
+            record["skip_reason"] = "outside_hours";
             record["summary"] = "Active hours ended while this evaluation was queued.";
             m_Db.SaveEvaluation(record);
             return;
@@ -418,6 +429,7 @@ void Assistant::Evaluate(const Job &job, const Json &config) {
         auto current = Current();
         const auto status = current.value("status", "unavailable");
         if (status != "active") {
+            record["skip_reason"] = status;
             if (status == "break") {
                 record["status"] = "intentional_break";
                 record["summary"] = "Pomodoro break in progress.";
@@ -432,89 +444,192 @@ void Assistant::Evaluate(const Job &job, const Json &config) {
         const auto has = [&](const char *scope) {
             return std::ranges::find(agent["tools"], scope) != agent["tools"].end();
         };
+        const bool calendar = has("calendar") && m_Calendar.Connected();
+        const bool planning = calendar && agent["name"] == "daily_plan";
         Json context = {{"from_unix", start},
                         {"to_unix", end},
                         {"objectives", config["permissions"]["objectives"]}};
+        auto previous = m_Db.Evaluations(6, 0, name);
+        const auto last = std::ranges::find_if(previous, [](const auto &item) {
+            return item.value("ai_assessed",false);
+        });
+        const auto today = LocalHour(end,0);
+        const auto taskId = current.value("task_id","");
+        record["task_id"] = taskId;
         if (has("activity")) {
-            context["activity"] = m_Db.Activity(start, end, 20);
-            if (focus && context["activity"]["events"].empty()) {
-                m_Db.SaveEvaluation(record);
-                return;
+            record["observed"] = {{"app",current.value("app","")},{"website",current.value("website","")},
+                                  {"route",current.value("route","")},{"title",current.value("title","")}};
+            // A saved deadline identifies one scheduled run, even if the service was
+            // stopped between storing its result and advancing the scheduler.
+            if (automatic) {
+                Json signature = {name,schedule.at("next"),schedule.at("objective"),agent,taskId,record["observed"]};
+                record["fingerprint"] = std::to_string(std::hash<std::string>{}(signature.dump()));
+                if (last!=previous.end() && record["fingerprint"]==last->value("fingerprint","")) return;
             }
             context["current"] = current;
-            context["rules"] = Json::array();
-            for (const auto &rule : m_Db.AssistantValue("rules")) {
-                if (rule["enabled"] != true || (rule["expires"] != 0 && rule["expires"] < end))
-                    continue;
-                context["rules"].push_back(rule);
+            context["activity"] = m_Db.Activity(start,end,12);
+            const auto totals = [&](double from) {
+                auto data = m_Db.Activity(from,end,8);
+                data.erase("events");
+                data.erase("sessions");
+                return data;
+            };
+            context["today"] = totals(today);
+            if (last!=previous.end()) {
+                const double since = last->value("to",start);
+                context["since_previous"] = totals(since);
+                context["elapsed_seconds"] = end-since;
             }
-            context["task_rules"] = m_Db.BehaviorValue("manual_rules");
+            auto outcomes = m_Db.Accountability(today,end);
+            outcomes.erase("days");
+            for (auto &[key,list] : outcomes.items()) {
+                if (list.size()>5) list.erase(list.begin()+5,list.end());
+            }
+            context["outcomes"] = std::move(outcomes);
+            for (const auto &item : previous) {
+                if (!item.value("ai_assessed",false)) continue;
+                context["previous"].push_back({{"at",item["at"]},{"status",item["status"]},
+                    {"alignment",item["plan_alignment"]},{"feedback",item["feedback"]},
+                    {"consecutive",item.value("consecutive",0)},{"actions_taken",item["executed"].size()}});
+            }
+            for (const auto &rule : m_Db.AssistantValue("rules")) {
+                if (rule["enabled"] != true || (rule["expires"] != 0 && rule["expires"] < end)) continue;
+                context["rules"].push_back({rule["target_type"],rule["target"],rule["expires"]});
+                if (context["rules"].size()>=8) break;
+            }
         }
         if (has("tasks")) {
             try {
+                const auto space = m_Anytype.GetSpaceID();
+                auto plan = m_Db.VisibilityPlan(Day(end),space);
+                if (!plan.is_null()) context["visibility_plan"] = plan.at("tasks");
                 Registry registry;
                 m_Anytype.RegisterTools(registry, [this] { CheckCancelled(); });
-                context["tasks"] = registry.Execute("anytype_list_tasks", {{"limit", 8}});
+                const auto compact = [&](Json &task) {
+                    m_Db.ObserveTask(space,task);
+                    task.erase("content");
+                    for(auto &[key,value] : task.items()) {
+                        if (value.is_string() && key!="id") value = value.get<std::string>().substr(0,240);
+                        if (value.is_array() && value.size()>4) value.erase(value.begin()+4,value.end());
+                    }
+                };
+                auto tasks = registry.Execute("anytype_list_tasks", {{"limit", planning ? 40 : 8}});
+                for (auto &task : tasks.at("tasks")) compact(task);
+                context["tasks"] = std::move(tasks);
+                std::set<std::string> selected{taskId};
+                if (last!=previous.end()) selected.insert(last->value("task_id",""));
+                for (const auto &id : selected) {
+                    if (id.empty()) continue;
+                    auto details = registry.Execute("anytype_get_task",{{"id",id}});
+                    auto &task = details.at("tasks").at(0);
+                    compact(task);
+                    context[id==taskId?"selected_task":"previous_task"] = task;
+                }
             } catch (const std::exception &) {
-                context["tasks"] = "Unavailable";
+                context["task_warning"] = "Anytype unavailable or incomplete.";
             }
         }
         CheckCancelled();
-        auto previous = m_Db.Evaluations(4, 0, name);
         if (has("history")) {
             auto recent = m_Db.Conversations("", 4, 0);
-            for (auto &row : recent)
-                row.erase("agent");
+            for (auto &row : recent) row.erase("agent");
             context["recent_conversations"] = std::move(recent);
         }
-        if (focus && has("activity")) {
-            record["observed"] = {{"app", current["app"]},
-                                  {"website", current["website"]},
-                                  {"title", current["title"]}};
-            Json signature = {current,
-                              context["tasks"],
-                              context["objectives"],
-                              context["rules"],
-                              context["task_rules"],
-                              schedule.at("objective"),
-                              agent};
-            for (const auto &event : context["activity"]["events"])
-                signature.push_back(
-                    {event["app"], event["title"], event["category"], event["focus_state"]});
-            const auto fingerprint = std::to_string(std::hash<std::string>{}(signature.dump()));
-            record["fingerprint"] = fingerprint;
-            if (!previous.empty() && previous[0].value("fingerprint", "") == fingerprint &&
-                previous[0]["error"] == "" && previous[0]["feedback"] == "") {
-                record["summary"] = "Activity and priorities unchanged. Skipped inference.";
-                record["status"] = previous[0]["status"];
-                m_Db.SaveEvaluation(record);
-                return;
-            }
+        if (calendar) {
+            context["calendar"] = m_Calendar.Context(planning);
+            CheckCancelled();
         }
-        if (!has("activity")) previous.clear();
-        context["previous"] = Json::array();
-        for (const auto &item : previous)
-            context["previous"].push_back({{"at", item["at"]},
-                                           {"status", item["status"]},
-                                           {"summary", item["summary"]},
-                                           {"feedback", item["feedback"]}});
-        const auto instructions = agent.at("prompt").get<std::string>() +
-                                  "\nObjective: " + schedule.at("objective").get<std::string>();
-        auto data = Assessment(config, name, instructions, context, EvaluationSchema());
+        const bool mayPlan = calendar && (focus || planning) && has("actions") && has("activity") &&
+            has("tasks") && context.contains("tasks") && context["calendar"]["complete"] == true &&
+            config["permissions"]["mode"] != "observe" && (!automatic || WorkingHours(schedule));
+        auto instructions = agent.at("prompt").get<std::string>() +
+            "\nObjective: " + schedule.at("objective").get<std::string>() +
+            " Compare intended and observed work. Answer whether the user followed the plan, cite evidence, "
+            "separate confirmed progress from uncertainty and recommend one concrete next step. "
+            "Anytype and selected priorities govern opportunity cost. Distinguish direct, supporting, "
+            "necessary unplanned, optional, distracting work and intentional breaks. Development can displace writing. "
+            "Composing, performances, publications, research, workshops, teaching and professional outreach "
+            "can involve social media. Intentions are self-reports and behavioral forecasts are estimates. "
+            "Never infer completion, publishing or phone use from desktop activity or gaps. "
+            "Ask for confirmation if a planned session's outcome is unclear. Avoid interrupting deep work. "
+            "Keep periodic checks brief. Only suggest restrictions for repeated, evidenced distraction.";
+        instructions +=
+            " Calendar entries are intentions only. Never infer completion from them or classify "
+            "unscheduled activity as distraction by default. Compare the current time, scheduled "
+            "events, selected task, open tasks, confirmed outcomes, desktop history and objectives. "
+            "Account for meetings, breaks, offline work, schedule changes, missing data and unexpected responsibilities.";
+        auto schema = EvaluationSchema();
+        if (planning) {
+            instructions +=
+                " Plan the remainder of today. Review unfinished commitments from previous days "
+                "against open task IDs, deadlines, priorities, confirmed progress and professional goals. "
+                "Favor artistic and scientific work. Estimate realistic durations, include breaks and meals, "
+                "preserve appointments and leave at least 20 percent free. Avoid duplicating tasks. "
+                "Provide a concise proposed schedule in summary. Never claim a write or task completion. "
+                "Return no intervention actions.";
+        }
+        if (mayPlan) {
+            schema["properties"]["calendar_changes"] = Agenda::Calendar::ChangeSchema(focus);
+            schema["required"].push_back("calendar_changes");
+            instructions +=
+                " Use calendar_changes only for future blocks today within working hours. Use local "
+                "YYYY-MM-DDTHH:MM, 5 to 120 minutes per block. Use [] when no changes are justified. ";
+            instructions += focus ?
+                "Only when substantially behind with corroborating evidence, reschedule at most one "
+                "future managed event by UID. Ignore small deviations. Never rebuild the day." :
+                "Use free slots. Include the exact open Anytype task_id or '-' for unrelated blocks. "
+                "Priority is 1 (highest) to 9 (lowest). Only update managed events by their UID.";
+        }
+        auto data = Assessment(config, name, instructions, context, schema);
         record.update(data);
+        record["ai_assessed"] = true;
+        int consecutive = 0;
+        if (focus && data["status"]=="distracted" && data["plan_alignment"]=="off_plan" &&
+            !data["evidence"].empty() && record.contains("observed")) {
+            consecutive = 1;
+            if (!previous.empty() && previous.front().value("ai_assessed",false) &&
+                previous.front()["feedback"]=="" && previous.front()["error"]=="" &&
+                previous.front()["task_id"]==taskId && previous.front()["observed"]==record["observed"] &&
+                previous.front()["to"]>=end-1800)
+                consecutive += previous.front().value("consecutive",0);
+        }
+        record["consecutive"] = consecutive;
         id = m_Db.SaveEvaluation(record);
         if (!has("actions") || config["permissions"]["mode"] == "observe" ||
             (automatic && !WorkingHours(schedule)))
             return;
+        if (mayPlan && !data.at("calendar_changes").empty() &&
+            (planning || (data["plan_alignment"] == "off_plan" && !data["evidence"].empty() &&
+                          data["status"] != "insufficient_information" &&
+                          data["status"] != "intentional_break" && data["status"] != "idle"))) {
+            CheckCancelled();
+            const auto outcome = m_Calendar.Propose(data.at("calendar_changes"), data.at("summary"),
+                                                     context.at("calendar"), focus);
+            executed.push_back({{"type", "calendar_plan"}, {"outcome", outcome}});
+            m_Db.RecordActions(id, executed, "");
+        }
+        if (planning) {
+            std::lock_guard lock(m_Mutex);
+            CheckCancelled();
+            Notify("Agenda · " + data.at("summary").get<std::string>());
+            return;
+        }
         for (auto action : data["actions"]) {
             CheckCancelled();
             const auto type = action.at("type").get<std::string>();
             if (data["status"] == "idle" || data["status"] == "intentional_break" ||
                 data["status"] == "insufficient_information")
                 break;
+            auto live = Current();
+            if (focus && (data["plan_alignment"]!="off_plan" ||
+                live.value("behavior",Json::object()).value("state","")=="DEEP_WORK" ||
+                live.value("postponed",false))) break;
+            if (focus && std::ranges::any_of(
+                    std::array{"app","title","website","route","task_id","window_id","status"},
+                    [&](const char *key){return live[key]!=current[key];})) break;
             if (type != "notify") {
                 if (!focus || data["status"] != "distracted" || data["evidence"].empty() ||
-                    Current() != current || !context.contains("activity"))
+                    !context.contains("activity"))
                     continue;
                 auto target = action.at("target");
                 auto field = action.value("target_type", "application");
@@ -531,10 +646,7 @@ void Assistant::Evaluate(const Job &job, const Json &config) {
                     }
                 }
                 if (!supported) continue;
-                if (type == "create_rule" &&
-                    (previous.empty() || previous[0]["status"] != "distracted" ||
-                     previous[0]["error"] != "" || previous[0]["feedback"] != "" ||
-                     !previous[0].contains("observed") || previous[0]["observed"][key] != target)) {
+                if (type == "create_rule" && consecutive < 2) {
                     // Retain the first observation in the assessment. A pending manual approval
                     // would prevent an authorized rule on the next independent observation.
                     if (config["permissions"]["mode"] != "suggest") continue;
@@ -550,7 +662,8 @@ void Assistant::Evaluate(const Job &job, const Json &config) {
         std::string error = m_Cancelled ? "Cancelled" : ex.what();
         if (!id) {
             record["error"] = error;
-            record["summary"] = "Evaluation did not complete.";
+            record["skip_reason"] = error;
+            record["summary"] = "AI assessment could not be performed.";
             m_Db.SaveEvaluation(record);
         } else
             m_Db.RecordActions(id, executed, error);

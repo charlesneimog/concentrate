@@ -82,12 +82,13 @@ void Research() {
 
 Json Decision() {
     return {{"status", "distracted"},
-            {"confidence", .9},
+            {"confidence", .9},{"plan_alignment","off_plan"},{"progress","Unconfirmed"},
+            {"recommendation","Resume writing"},
             {"summary", "Repeated unrelated activity"},
             {"current_priority", "Writing"},
             {"evidence",
              Json::array(
-                 {{{"application", "mpv"}, {"duration_seconds", 60}, {"reason", "Unrelated"}}})},
+                 {{{"activity", "mpv"}, {"duration_minutes", 1}, {"relationship_to_priority", "unrelated"}}})},
             {"actions", Json::array({{{"type", "create_rule"},
                                       {"target_type", "application"},
                                       {"target", "mpv"},
@@ -283,7 +284,7 @@ void Scheduler() {
     auto count = calls.load();
     run();
     idle();
-    Check(calls == count && call("rules").size() == 1, "skip unchanged and observe only");
+    Check(calls == count+1 && call("rules").size() == 1, "reassess unchanged and observe only");
     Check(db.Evaluations(1, 0)[0]["executed"].empty(), "observe does not intervene");
     call("rule", {{"action", "create_rule"},
                   {"target_type", "website"},
@@ -316,7 +317,7 @@ void Scheduler() {
     idle();
     Check(call("rules").size() == 1, "wait for recurring evidence");
     auto changed = current;
-    changed["title"] = "Second video";
+
     observe(changed);
     call("run", {{"name", "recurring"}});
     idle();

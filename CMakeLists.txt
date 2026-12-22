@@ -26,6 +26,7 @@ include(${CPM_FILE})
 find_package(SQLite3 REQUIRED)
 find_package(PkgConfig REQUIRED)
 find_package(LibXml2 REQUIRED)
+pkg_check_modules(ICAL REQUIRED IMPORTED_TARGET libical>=3.0)
 find_package(OpenSSL 3 REQUIRED)
 
 pkg_check_modules(PC_DBUS REQUIRED dbus-1)
@@ -93,6 +94,10 @@ add_definitions(${PC_LIBSECRET_CFLAGS_OTHER})
 add_library(
     concentrate_core STATIC
     src/agent.cpp
+    src/caldav.cpp
+    src/ical.cpp
+    src/calendar.cpp
+    src/calendar_plan.cpp
     src/anytype_tools.cpp
     src/web.cpp
     src/http.cpp
@@ -186,7 +191,7 @@ else()
 endif()
 target_link_libraries(
     concentrate_core
-    PRIVATE llama-common LibXml2::LibXml2
+    PRIVATE llama-common LibXml2::LibXml2 PkgConfig::ICAL
     PUBLIC cpp-httplib
            vendor::nlohmann
            ${CONCENTRATE_SQLITE_TARGET}
@@ -199,6 +204,14 @@ target_compile_definitions(concentrate PRIVATE CONCENTRATE_VERSION="v${PROJECT_V
 
 include(CTest)
 if(BUILD_TESTING)
+    add_executable(calendar-tests tests/calendar_test.cpp)
+    target_link_libraries(calendar-tests PRIVATE concentrate_core)
+    add_test(NAME concentrate-calendar COMMAND calendar-tests)
+    find_program(NODE_EXECUTABLE node)
+    if(NODE_EXECUTABLE)
+        add_test(NAME concentrate-agenda COMMAND ${NODE_EXECUTABLE} --test ${CMAKE_SOURCE_DIR}/tests/agenda.test.mjs)
+        add_test(NAME concentrate-task-selection COMMAND ${NODE_EXECUTABLE} --test ${CMAKE_SOURCE_DIR}/tests/task-selection.test.mjs)
+    endif()
     add_executable(assistant-tests tests/assistant_test.cpp)
     target_link_libraries(assistant-tests PRIVATE concentrate_core)
     add_test(NAME concentrate-assistant COMMAND assistant-tests)

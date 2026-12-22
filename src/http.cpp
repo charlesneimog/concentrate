@@ -181,3 +181,34 @@ std::string Http::Brave(const std::string &query, int count, const std::string &
                        "&count=" + std::to_string(std::clamp(count, 1, 20)),
                    {}, nullptr, false, key);
 }
+
+// Credentials are confined to this origin. DAV hrefs never select a host or a redirect.
+DavRequest NextcloudClient(const std::string &user, const std::string &password) {
+    auto client = std::make_shared<httplib::Client>(std::string(NextcloudOrigin));
+    client->set_connection_timeout(5);
+    client->set_read_timeout(12);
+    client->set_write_timeout(12);
+    client->set_max_timeout(std::chrono::seconds(20));
+    client->set_payload_max_length(4 * maxBytes);
+    client->set_follow_location(false);
+    client->set_path_encode(false);
+    client->set_keep_alive(true);
+    client->enable_server_certificate_verification(true);
+    client->enable_server_hostname_verification(true);
+    client->set_basic_auth(user, password);
+    return [client](const std::string &method, const std::string &path, const std::string &body,
+                    const std::string &etag, int depth) -> DavResponse {
+        httplib::Request req;
+        req.method = method;
+        req.path = path;
+        req.body = body;
+        if (depth >= 0) req.set_header("Depth", std::to_string(depth));
+        if (!body.empty())
+            req.set_header("Content-Type", method == "PUT" ? "text/calendar; charset=utf-8"
+                                                          : "application/xml; charset=utf-8");
+        if (!etag.empty()) req.set_header(etag == "*" ? "If-None-Match" : "If-Match", etag);
+        auto result = client->send(req);
+        if (!result) throw std::runtime_error("Nextcloud unavailable. Check connectivity and TLS.");
+        return {result->status, std::move(result->body), result->get_header_value("ETag")};
+    };
+}

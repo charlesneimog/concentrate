@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Browser policies · Concentrate</title>
+<link rel="stylesheet" href="policy.css"></head>
+<body><main class="wide">
+<small>Concentrate</small><h1>Browser access</h1>
+<div id="grants"></div>
+<form id="policy">
+<div class="grid">
+<label><input type="checkbox" name="enabled"> Enable browser restrictions</label>
+<label><input type="checkbox" name="paused"> Keep restrictions while paused</label>
+<label><input type="checkbox" name="offline"> Keep restrictions while disconnected</label>
+<label>Wait in seconds <input required type="number" min="0" max="300" name="wait"></label>
+<label>Access in minutes <input required type="number" min="1" max="240" name="minutes"></label>
+<label>Cooldown in minutes <input required type="number" min="1" max="240" name="cooldown"></label>
+</div>
+<h2>Website policies</h2>
+<p>First match wins. Domains include subdomains. Use local hours and weekday digits from 0 (Sunday) through 6 (Saturday).
+Focus requires an active focus timer. An optional Anytype task ID exempts that selected task.</p>
+<p>0 observes, 1 asks your intention, 2 adds a wait, 3 limits a timed session and 4 blocks until you explicitly override.
+All permissions expire. Level 4 as a starting level is a standing block. Automatic escalation to 4 also requires a matching authorization in AI Permissions.</p>
+<p>While disconnected, only local rules and existing permissions are available. Instagram publishing sessions include feed, profile and posts. Use the main domain for Instagram, Facebook and YouTube.</p>
+<div id="rules"></div>
+<nav><button type="button" id="add">Add policy</button><button type="button" id="defaults">Restore defaults</button>
+<button type="submit" class="primary">Save changes</button></nav>
+<p role="status" id="status"></p>
+</form></main><script src="../blocker.js"></script><script src="options.js"></script></body></html>

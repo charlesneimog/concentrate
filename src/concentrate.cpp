@@ -364,7 +364,9 @@ void Concentrate::RunMainLoop() {
                     };
                     const auto subject = matches(browser) ? browser.subject : std::string{};
                     const auto project = matches(editor) ? editor.subject : std::string{};
-                    if (matches(browser) && !browser.title.empty()) observed.title = browser.title;
+                    // Never fall back to a browser's desktop title (DM previews, account names).
+                    if (ContextAnalyzer::IsBrowser(observed.app_id))
+                        observed.title = matches(browser) ? browser.title : "";
                     PlannedTask task = planned ? *planned : PlannedTask{};
                     if (manual && (task.title.empty() || manual->title.empty() || manual->title == task.title)) {
                         if (task.title.empty()) {
@@ -380,6 +382,7 @@ void Concentrate::RunMainLoop() {
                     activity = ContextAnalyzer::Classify(observed, subject, project, task, *recurring,
                                                           m_Adaptive->ActivityRule(key),
                                                           &previousActivity);
+                    if (matches(browser)) activity.route = browser.title;
                     if (status == ActivityStatus::Active || activity.passive) {
                         measured = std::move(observed);
                         if (!subject.empty()) measured.app_id = subject;
@@ -441,17 +444,21 @@ void Concentrate::RunMainLoop() {
 
         try {
             bool titles, postponed;
+            Json estimates;
             {
                 std::lock_guard lock(m_BehaviorMutex);
                 postponed = m_Adaptive->Postponed(activity.feedbackKey, observedAt);
                 titles = m_Adaptive->Config().storeWindowTitles;
+                if (status == ActivityStatus::Active) estimates = m_Adaptive->AssessmentContext();
             }
             Json current = {{"status", ActivityStatusName(status)}};
             if (status == ActivityStatus::Active && measured.valid) {
                 current.update({{"app", m_RawWindow.app_id}, {"title", measured.title},
                     {"window_id", measured.window_id}, {"website", activity.subject},
                     {"focus", pomodoro == PomodoroPhase::Focus}, {"titles", titles},
-                    {"task", planned ? planned->title : ""}, {"project", activity.project},
+                    {"task", planned ? planned->title : manual ? manual->title : ""},
+                    {"task_id", activity.task}, {"route", activity.route}, {"behavior", estimates},
+                    {"project", activity.project},
                     {"category", measured.category}, {"state", focusState},
                     {"postponed", postponed}, {"exempt", postponed || activity.ignored || activity.recurring || activity.relevance >= .7}});
             } else if (status == ActivityStatus::Active) current["status"] = "no_window";
@@ -632,6 +639,7 @@ void Concentrate::PublishLive() {
         live = {{"current", mode == MonitoringMode::On ? WindowJson(m_Fw, m_CurrentState) : Json::object()},
                 {"monitoring_enabled", mode == MonitoringMode::On}, {"monitoring_mode", ModeName(mode)},
                 {"task_id", m_TaskId}, {"task_version", m_TaskVersion}, {"task_error", m_TaskError},
+                {"task_ready", m_TaskDocument.is_object()},
                 {"data_version", m_DataVersion}, {"pomodoro_version", m_PomodoroVersion}};
     }
     {
@@ -687,10 +695,11 @@ void Concentrate::RefreshDailyActivities() {
     InputChanged();
 }
 
-void Concentrate::SetTask(std::string id) {
+std::uint64_t Concentrate::SetTask(std::string id) {
+    std::uint64_t version;
     {
         std::lock_guard lock(m_GlobalMutex);
-        if (m_TaskId == id) return;
+        if (m_TaskId == id) return m_TaskVersion;
         m_SQLite->SetBehaviorValue("current_task_id", id);
         m_TaskId = std::move(id);
         auto placeholder = std::make_shared<PlannedTask>();
@@ -699,11 +708,12 @@ void Concentrate::SetTask(std::string id) {
         m_ManualTask.reset();
         m_TaskDocument = {};
         m_TaskError.clear();
-        ++m_TaskVersion;
+        version = ++m_TaskVersion;
         ++m_TaskRequest;
     }
     m_TaskWork.notify_one();
     InputChanged();
+    return version;
 }
 
 void Concentrate::RefreshTask(bool clearCache) {
@@ -783,7 +793,8 @@ void Concentrate::RunTaskWorker(std::stop_token stop) {
                         InputChanged();
                     }
                 }
-                accept(m_Anytype->GetPage(id), true);
+                const auto task = m_Anytype->GetPage(id);
+                if (accept(task, true)) m_SQLite->ObserveTask(space,task);
             } catch (const AnytypeError &error) {
                 std::lock_guard lock(m_GlobalMutex);
                 if (request == m_TaskRequest) {

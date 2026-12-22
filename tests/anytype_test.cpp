@@ -182,6 +182,76 @@ struct FakeAnytype {
     }
 };
 
+void TestCalendarPlanning() {
+    FakeAnytype fake;
+    SQLite db(":memory:");
+    Anytype api("http://127.0.0.1:" + std::to_string(fake.port), [](const auto &key) -> std::string {
+        return key == "api_key" ? "issued-key" : "spaceabcdef.key";
+    });
+    std::string secret;
+    const std::string day = Agenda::Local(std::time(nullptr), "%Y-%m-%d");
+    std::atomic<int> requests = 0;
+    auto dav = [&](const std::string &method, const std::string &, const std::string &body,
+                   const std::string &, int) -> DavResponse {
+        ++requests;
+        std::string props;
+        const std::string path = "/remote.php/dav/calendars/alice/work/";
+        std::string href = path;
+        if (body.contains("current-user-principal"))
+            props = "<d:current-user-principal><d:href>/remote.php/dav/principals/users/alice/</d:href></d:current-user-principal>";
+        else if (body.contains("calendar-home-set"))
+            props = "<c:calendar-home-set><d:href>/remote.php/dav/calendars/alice/</d:href></c:calendar-home-set>";
+        else if (method == "PROPFIND")
+            props = "<d:resourcetype><c:calendar/></d:resourcetype>";
+        else if (method == "REPORT") {
+            href += "lesson.ics";
+            props = "<c:calendar-data>BEGIN:VCALENDAR\nVERSION:2.0\nBEGIN:VEVENT\nUID:lesson\n"
+                    "SUMMARY:Music lesson\nDTSTART:" + Agenda::Utc(std::time(nullptr) - 600) +
+                    "\nDURATION:PT1H\nEND:VEVENT\nEND:VCALENDAR\n</c:calendar-data>";
+        } else throw std::runtime_error("Unexpected write");
+        return {207, "<d:multistatus xmlns:d=\"DAV:\" xmlns:c=\"urn:ietf:params:xml:ns:caldav\">"
+                     "<d:response><d:href>" + href + "</d:href><d:propstat><d:prop>" + props +
+                     "</d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>", {}};
+    };
+    auto loader = [&](const ModelOptions &, std::atomic<bool> &) {
+        return [&](const Json &messages, const Json &, const Output &, const std::string &schema) {
+            auto context = Json::parse(messages[1].at("content").get<std::string>());
+            if (!Json::parse(schema)["properties"].contains("calendar_changes") ||
+                context["calendar"]["events"][0]["title"] != "Music lesson" ||
+                context["current"]["app"] != "editor" || context["selected_task"]["id"] != "task1" ||
+                context["tasks"]["tasks"][0]["title"] != "Read paper" ||
+                context["objectives"] != "Compose music" || !context.contains("activity") ||
+                !context.contains("outcomes") || !context["calendar"].contains("free_slots"))
+                throw std::runtime_error("Incomplete planning context");
+            Json decision = {{"status", "productive"}, {"progress", "Unconfirmed"},
+                {"summary", "Attend lesson"}, {"current_priority", "Music"}, {"confidence", 0.75},
+                {"recommendation", "Continue"}, {"plan_alignment", "on_plan"},
+                {"actions", Json::array()}, {"evidence", Json::array()}, {"calendar_changes", Json::array()}};
+            return Json{{"role", "assistant"}, {"content", decision.dump()}};
+        };
+    };
+    Assistant assistant(db, api, [] {}, loader,
+        {[&](const auto &, const auto &) { return dav; }, [&] { return secret; },
+         [&](const auto &s) { secret = s; return true; }});
+    assistant.Request("model", {{"path", "/test.gguf"}});
+    assistant.Request("permissions", {{"objectives", "Compose music"}});
+    assistant.Request("calendar_connect", {{"date", day}, {"user", "alice"}, {"password", "fake"}});
+    assistant.Observe({{"status", "active"}, {"app", "editor"}, {"task_id", "task1"}, {"window_id", 2}},
+                      {}, [](auto &) {});
+    for (const auto *name : {"daily_plan", "focus_check"}) {
+        assistant.Request("run", {{"name", name}});
+        for (int i = 0; i < 3000; ++i) {
+            const auto state = assistant.Request("status", Json::object());
+            if (state["active"] == "" && state["queued"] == 0) break;
+            std::this_thread::sleep_for(1ms);
+        }
+        auto results = db.Evaluations(1, 0, name);
+        Check(!results.empty() && results[0]["error"] == "" && results[0]["summary"] == "Attend lesson",
+              "scheduled planner and focus checks combine local context");
+    }
+    Check(fake.creationCalls == 0 && requests >= 12, "no Anytype writes from calendar planner");
+}
+
 void TestVisibility() {
     FakeAnytype fake;
     const auto endpoint = "http://127.0.0.1:" + std::to_string(fake.port);
@@ -192,7 +262,8 @@ void TestVisibility() {
     std::atomic<int> generations = 0;
     auto loader = [&](const ModelOptions &, std::atomic<bool> &) {
         return [&](const Json &, const Json &, const Output &, const std::string &schema) {
-            Json output = {{"summary", "Recorded progress"}, {"current_priority", "Demo"}};
+            Json output = {{"summary", "Recorded progress"}, {"current_priority", "Demo"},
+                           {"plan_alignment","on_plan"},{"progress","Unconfirmed"},{"recommendation","Finish demo"}};
             if (Json::parse(schema)["properties"].contains("tasks")) {
                 ++generations;
                 output["tasks"] = {"Read paper", "Draft a demo"};
@@ -279,6 +350,7 @@ void TestVisibility() {
 }
 
 void TestAnytype() {
+    TestCalendarPlanning();
     TestVisibility();
     FakeAnytype fake;
     std::map<std::string, std::string> secrets{{"api_key", "legacy-key"}, {"default_space_id", "spaceabcdef.key"}};

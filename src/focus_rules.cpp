@@ -45,6 +45,7 @@ bool Applies(const Json &rule, const Json &current, const Json &permissions, std
                                    : type == "website" ? "website"
                                                        : "app");
     if (value != rule.at("target")) return false;
+    if (rule.contains("route") && rule["route"] != current.value("route","")) return false;
     if (rule.at("scope") == "focus" && current.at("focus") != true) return false;
     if (rule.at("scope") == "scheduled") {
         std::tm local{};
@@ -134,6 +135,9 @@ Json Assistant::ChangeRule(const std::string &action, const Json &args, bool man
             for (const auto &other : rules)
                 id = std::max(id, other.at("id").get<int>() + 1);
         }
+        if (!manual && evaluation && rule["target_type"]=="website" && m_Current.contains("route"))
+            rule["route"] = m_Current["route"];
+        if (action=="approve_rule" && it->contains("route")) rule["route"] = it->at("route");
         rule["id"] = id;
         rule["pending"] = !enabled;
         rule["automatic"] = !manual;
@@ -195,6 +199,27 @@ Json Assistant::Apply(const std::string &action, const Json &args, bool manual,
     return ChangeRule(action, args, manual, evaluation);
 }
 
+Json Assistant::BrowserContext(const std::string &domain, const std::string &route) {
+    std::lock_guard lock(m_Mutex);
+    const auto &permissions = m_Config.at("permissions");
+    if (permissions.at("paused") == true) return {{"status","paused"}};
+    const auto task = m_Current.value("task_id","");
+    auto result = m_Db.AccessContext(domain,route,task);
+    result["status"] = "ok";
+    result["task"] = task;
+    result["taskTitle"] = m_Current.value("task","");
+    result["focus"] = m_Current.value("focus",false);
+    const auto behavior = m_Current.value("behavior",Json::object());
+    result["deep"] = behavior.value("state","") == "DEEP_WORK";
+    if (m_Current.value("website","") == domain && m_Current.value("route","")==route)
+        result["estimates"] = behavior;
+    result["adaptive"] = permissions.at("mode") != "observe";
+    result["restrict"] = (permissions.at("mode")=="assist" || permissions.at("mode")=="enforce") &&
+        Contains(permissions.at("allow"),"website:"+domain) && !Protected(permissions,m_Current);
+    result["maxMinutes"] = permissions.at("max_minutes");
+    return result;
+}
+
 bool Assistant::WebsiteRule(const std::string &domain, bool confirm) {
     std::lock_guard lock(m_Mutex);
     const auto &permissions = m_Config.at("permissions");
@@ -244,7 +269,8 @@ void Assistant::Observe(const Json &current, const WindowAction &action,
     }
     const auto id = current.at("window_id").get<std::int64_t>();
     auto it = std::ranges::find_if(m_Rules, [&](const auto &rule) {
-        return Applies(rule, current, permissions, std::time(nullptr));
+        // Website gates and temporary permissions belong to the browser.
+        return rule["target_type"]!="website" && Applies(rule, current, permissions, std::time(nullptr));
     });
     if (it == m_Rules.end() || Protected(permissions, current)) {
         if (id >= 0) m_PreviousWindow = id;

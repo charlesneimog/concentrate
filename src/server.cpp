@@ -35,6 +35,15 @@ double Now() {
     return std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
 }
 
+void ValidateBrowserActivity(const std::string &domain, const std::string &route) {
+    static constexpr std::string_view routes[] = {"unknown","feed","reels","explore","direct",
+        "profile","publishing","post","shorts","video","search","subscriptions","home","channel"};
+    if (domain.empty() || domain.size()>253 ||
+        domain.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789.-") != domain.npos ||
+        std::ranges::find(routes,route) == std::end(routes))
+        throw std::invalid_argument("Expected a domain and normalized browser category.");
+}
+
 int QueryNumber(const httplib::Request &request, const char *name, int fallback, int maximum) {
     const auto raw = request.get_param_value(name);
     if (raw.empty()) return fallback;
@@ -62,7 +71,7 @@ bool Concentrate::InitServer() {
                                      port = m_Port](const auto &req, auto &res) {
         const auto host = req.get_header_value("Host");
         const auto origin = req.get_header_value("Origin");
-        const bool extension = req.path == "/api/v1/special_project" &&
+        const bool extension = (req.path == "/api/v1/special_project" || req.path == "/api/v1/browser") &&
             (origin.starts_with("moz-extension://") || origin.starts_with("chrome-extension://"));
         if ((!host.empty() && host != local && host != loopback &&
              !(port == 80 && (host == "localhost" || host == "127.0.0.1"))) ||
@@ -171,8 +180,8 @@ bool Concentrate::InitServer() {
         if (id.size() > 512 || id == "." || id == ".." || id.find_first_not_of(
             "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-.") != std::string::npos)
             throw std::invalid_argument("Invalid Anytype task ID.");
-        SetTask(std::move(id));
-        Reply(res, {{"status", "ok"}});
+        const auto version = SetTask(std::move(id));
+        Reply(res, {{"status", "ok"}, {"task_version", version}});
     }));
     m_Server.Post("/api/v1/focus/rules", Api([this](const httplib::Request &req, auto &res) {
         const auto body = Json::parse(req.body);
@@ -377,11 +386,38 @@ bool Concentrate::InitServer() {
         extensionHeaders(res);
         res.status = 204;
     });
+    m_Server.Options("/api/v1/browser", [extensionHeaders](const auto &, auto &res) {
+        extensionHeaders(res);
+        res.status = 204;
+    });
+    m_Server.Post("/api/v1/browser", Api([this,extensionHeaders](const auto &req, auto &res) {
+        extensionHeaders(res);
+        res.set_header("Cache-Control","no-store");
+        if (req.get_header_value("Content-Type") != "application/json" || req.get_header_value("Host").empty())
+            throw std::invalid_argument("Expected a local JSON request.");
+        const auto data = Json::parse(req.body);
+        ValidateBrowserActivity(data.at("domain"),data.at("route"));
+        if (m_Mode.load() != MonitoringMode::On) {
+            Reply(res,{{"status","paused"}});
+            return;
+        }
+        if (data.contains("id")) {
+            m_SQLite->RecordAccess(data);
+            Reply(res,{{"status","saved"}});
+        } else Reply(res,m_Assistant->BrowserContext(data.at("domain"),data.at("route")));
+    }));
+    m_Server.Post("/api/v1/behavior/access_feedback", Api([this](const auto &req, auto &res) {
+        const auto data = Json::parse(req.body);
+        m_SQLite->AccessFeedback(data.at("id"),data.at("feedback"));
+        Reply(res,{{"ok",true}});
+    }));
     m_Server.Post("/api/v1/special_project", Api([this, extensionHeaders](const httplib::Request &req, auto &res) {
         extensionHeaders(res);
         const auto body = Json::parse(req.body);
-        const auto title = body.at("title").get<std::string>();
         const auto app = body.at("app_id").get<std::string>();
+        const bool editor = app == "Neovim";
+        const auto title = editor ? body.at("title").get<std::string>() : body.value("route","unknown");
+        if (!editor) ValidateBrowserActivity(app,title);
         const bool focus = body.at("focus").get<bool>();
         if (body.value("check_site", false)) {
             Reply(res, {{"restricted", m_Mode.load() == MonitoringMode::On &&
@@ -396,7 +432,14 @@ bool Concentrate::InitServer() {
                 Reply(res, {{"status", "paused"}});
                 return;
             }
-            const bool editor = app == "Neovim";
+            if (!editor) {
+                const auto at = body.value("at", Now());
+                if (at < m_LastBrowserEvent || at < Now()-10 || at > Now()+2) {
+                    Reply(res,{{"status","stale"}});
+                    return;
+                }
+                m_LastBrowserEvent = at;
+            }
             auto &hint = editor ? m_EditorHint : m_BrowserHint;
             hint = {};
             if (focus) hint = {editor ? title : app, title, -1, {}, Clock::now(), true};

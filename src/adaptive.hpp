@@ -32,6 +32,7 @@ class AdaptiveMonitor {
     std::int64_t Delivered(const Intervention &intervention);
     bool Feedback(std::int64_t id, FeedbackAction action, double now);
     nlohmann::json Snapshot() const;
+    nlohmann::json AssessmentContext() const;
     nlohmann::json Model(unsigned steps, double now, std::optional<BehaviorState> durationState,
                          bool includeOccupancy) const;
     const BehaviorConfig &Config() const { return m_Config; }

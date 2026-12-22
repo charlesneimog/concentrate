@@ -1,8 +1,8 @@
 {
     "manifest_version": 2,
     "name": "Concentrate",
-    "version": "0.0.2",
-    "description": "Track browser focus and block Instagram, Facebook, and YouTube Shorts while keeping regular YouTube videos available.",
+    "version": "0.1.0",
+    "description": "Local focus tracking, route policies and intentional access with temporary permissions.",
     "browser_action": {
         "default_popup": "static/popup.html",
         "default_icon": {
@@ -10,37 +10,30 @@
         }
     },
     "background": {
-        "scripts": ["blocker.js", "background.js"]
+        "scripts": [
+            "blocker.js",
+            "background.js"
+        ]
     },
     "permissions": [
         "tabs",
         "storage",
-        "webRequest",
-        "webRequestBlocking",
         "webNavigation",
-        "http://localhost/*",
-        "*://*.instagram.com/*",
-        "*://*.facebook.com/*",
-        "*://*.fb.com/*",
-        "*://*.fb.watch/*",
-        "*://*.youtube.com/*"
+        "alarms",
+        "http://localhost/*"
     ],
-    "content_scripts": [
-        {
-            "matches": ["*://*.youtube.com/*"],
-            "css": ["youtube-shorts.css"],
-            "run_at": "document_start",
-            "all_frames": true
-        }
-    ],
-    "web_accessible_resources": ["static/blocked.html"],
     "browser_specific_settings": {
         "gecko": {
             "id": "io.concentrate@github.com",
             "data_collection_permissions": {
-                "required": ["none"]
+                "required": [
+                    "none"
+                ]
             }
         }
+    },
+    "options_ui": {
+        "page": "static/options.html",
+        "open_in_tab": true
     }
 }
-

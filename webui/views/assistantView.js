@@ -151,8 +151,6 @@ export class AssistantView {
         this.root = document.getElementById("view-assistant");
         this.desktop = window.matchMedia("(min-width: 64rem)");
         this.desktop.onchange = () => this.setView(this.view);
-        element("show-chat").onclick = () => this.showStats(false);
-        element("show-stats").onclick = () => this.showStats(true);
         this.expand = () => setView("assistant");
         element("expand").onclick = this.expand;
         element("back").onclick = () => this.showChat();
@@ -204,24 +202,15 @@ export class AssistantView {
         if (this.section !== "AI Chat") run(() => this.open("AI Chat"));
     }
 
-    showStats(stats) {
-        this.stats = stats;
-        element("show-stats").setAttribute("aria-pressed", String(stats));
-        element("show-chat").setAttribute("aria-pressed", String(!stats));
-        document.getElementById("session-stats").hidden = !stats;
-        element("dock").hidden = stats;
-        this.setView("tasks");
-    }
-
     // The dashboard and expanded assistant share the same composer and live stream.
     setView(view) {
         this.view = view;
-        const docked = view === "tasks";
-        const visible = view === "assistant" || (docked && !(this.desktop.matches && this.stats));
+        const docked = view === "tasks" && !this.desktop.matches;
+        const visible = view === "assistant" || docked;
         this.root.classList.toggle("hidden", !visible);
         clearInterval(this.timer);
         if (!visible) return;
-        const container = element(docked ? (this.desktop.matches ? "dock" : "inline") : "full");
+        const container = element(docked ? "inline" : "full");
         const scrollTop = this.thread.scrollTop;
         if (this.root.parentNode !== container) container.append(this.root);
         this.root.classList.toggle("ai-docked", docked);
@@ -618,7 +607,7 @@ export class AssistantView {
     }
 
     agents(agents) {
-        const scopes = ["activity", "history", "tasks", "actions", "research"];
+        const scopes = ["activity", "history", "tasks", "calendar", "actions", "research"];
         const edit = (agent) => {
             this.panel.replaceChildren();
             const fields = input("Agent name", "name", agent.name) + input("Markdown instructions", "prompt", agent.prompt, "textarea") +

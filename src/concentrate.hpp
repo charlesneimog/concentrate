@@ -45,7 +45,7 @@ class Concentrate {
     void SayIntervention(const Intervention &item);
 
     void RefreshDailyActivities();
-    void SetTask(std::string id);
+    std::uint64_t SetTask(std::string id);
     void RefreshTask(bool clearCache = false);
     void RunTaskWorker(std::stop_token stop);
     void UpdatePomodoro(const nlohmann::json &state);
@@ -113,6 +113,7 @@ class Concentrate {
         bool focused = false;
     };
     ActivityHint m_BrowserHint;
+    double m_LastBrowserEvent = 0;
     ActivityHint m_EditorHint;
     FocusedWindow m_RawWindow; // Scheduler-owned.
 

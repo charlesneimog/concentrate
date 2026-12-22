@@ -570,6 +570,27 @@ void AdaptiveMonitor::ObserveOutcomes(const ActivityContext &activity, ActivityS
     }
 }
 
+nlohmann::json AdaptiveMonitor::AssessmentContext() const {
+    Json next = Json::object();
+    if (m_Prediction.confidence > 0)
+        for (size_t i = 0; i < kPredictiveStates; ++i)
+            next[std::string(kBehaviorNames[i])] = m_Prediction.probabilities[i];
+    Json result = {{"state", kBehaviorNames[static_cast<size_t>(m_State)]},
+                   {"activity_seconds", m_Features.activitySeconds},
+                   {"state_seconds", m_Temporal.elapsed}, {"next_state_estimates", next},
+                   {"transition_confidence", m_Prediction.confidence},
+                   {"duration_confidence", m_Temporal.durationConfidence}};
+    if (m_Temporal.state == BehaviorState::DISTRACTION && !m_Sequence.Pending()) {
+        for (const auto &horizon : m_Temporal.horizons) {
+            if (horizon.minutes != 5) continue;
+            result["remain_distracted_5m"] = Value(horizon.remain);
+            if (horizon.direct)
+                result["direct_focus_return_5m"] = (*horizon.direct)[0] + (*horizon.direct)[1];
+        }
+    }
+    return result;
+}
+
 nlohmann::json AdaptiveMonitor::Snapshot() const {
     Json windows = Json::array();
     for (const auto &w : m_Features.windows) {

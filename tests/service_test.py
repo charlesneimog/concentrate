@@ -244,14 +244,28 @@ def test_niri(binary, root, env):
         streams.append(Stream(port))
         call(port, "/api/v1/stream", status=503)
         assert call(port, "/api/v1/dashboard")["recurring"] == []
+        selection = call(port, "/api/v1/task/set_current", {"id": "example-task"})
+        assert selection["task_version"] > initial["task_version"]
+        selected = stream.wait(lambda frame: frame["task_id"] == "example-task")
+        assert selected["task_version"] >= selection["task_version"] and not selected["task_ready"]
+        cleared = call(port, "/api/v1/task/set_current", {"id": ""})
+        assert cleared["task_version"] > selected["task_version"]
+        assert call(port, "/api/v1/task/set_current", {"id": ""}) == cleared
+        stream.wait(lambda frame: frame["task_id"] == "" and frame["task_version"] == cleared["task_version"])
         page = call(port, "/")
-        for component in (b'view-tasks', b'view-assistant', b'ai-compose', b'ai-dock', b'session-stats'):
+        assert b'id="ai-dock"' not in page and b'id="ai-show-chat"' not in page
+        for component in (b'view-tasks', b'view-assistant', b'ai-compose', b'session-stats'):
             assert page.count(b'id="' + component + b'"') == 1, component
-        assert page.index(b'data-view="assistant"') < page.index(b'data-view="tasks"')
+        assert page.index(b'data-view="assistant"') < page.index(b'data-view="agenda"') < page.index(b'data-view="tasks"')
         assert b'<title>Concentrate \xc2\xb7 AI Chat</title>' in page
         assert b'AssistantView' in call(port, "/views/assistantView.js")
         base = "/api/v1/ai/"
         assert call(port, base + "models", {}) == []
+        assert b'AgendaView' in call(port, "/views/agendaView.js")
+        assert call(port, base + "calendar_day", {"date": "2026-01-01"})["connected"] is False
+        agents = call(port, base + "config", {})["agents"]
+        assert "calendar" in agents["daily_plan"]["tools"] and "calendar" in agents["focus_check"]["tools"]
+        call(port, base + "agent", {**agents["research"], "tools": ["calendar", "research"]}, status=400)
         models = root / "Models"
         (models / "nested").mkdir(parents=True)
         for name in ("a.gguf", "nested/a.gguf", "nested/b model.GGUF", "Modelfile", "a.gguf.metadata"):

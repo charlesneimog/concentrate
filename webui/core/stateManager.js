@@ -32,6 +32,8 @@ export class StateManager {
 
             // focus/task state
             "setCurrentTaskId",
+            "showCurrentTask",
+            "syncCurrentTask",
 
             // status rendering
             "renderCurrentStatus",
@@ -72,6 +74,7 @@ export class StateManager {
     setView(view) {
         this.currentView = view;
         this._assistant.setView(view);
+        this._agenda.setVisible(view === "agenda");
         if (view !== "behavior") this._behavior.hide();
 
         const tasksView = document.getElementById("view-tasks");
@@ -145,7 +148,10 @@ export class StateManager {
             this.refreshStatsOnly();
         } else if (view === "tasks") {
             if (!this.tasksLoaded) this.refreshAll();
-            else this.refreshStatsOnly();
+            else {
+                this.refreshStatsOnly();
+                this.refreshTaskDetail().catch(console.error);
+            }
         } else if (view === "behavior") {
             this._behavior.show();
         } else if (view === "history") {
@@ -160,6 +166,7 @@ export class StateManager {
         if (view === "tasks") pageTitle = "Concentrate · Focus & Chat";
         else if (view === "pomodoro") pageTitle = "Focus Dashboard - Pomodoro";
         else if (view === "behavior") pageTitle = "Focus Dashboard - Behavior";
+        else if (view === "agenda") pageTitle = "Concentrate · Agenda";
         else if (view === "assistant") pageTitle = "Concentrate · AI Chat";
         else if (view === "history") pageTitle = "Focus Dashboard - History";
 
@@ -228,28 +235,70 @@ export class StateManager {
         return await API.loadHistoryRaw();
     }
 
+    showCurrentTask(id) {
+        if (this.currentTaskId === id) return;
+        this.currentTaskId = id;
+        this.taskDetailVersion = null;
+        this.renderCurrentTask(this.lastTasks);
+    }
+
+    syncCurrentTask() {
+        // The POST and live stream can arrive in either order.
+        if (this.taskAck && this.liveSnapshot?.task_version >= this.taskAck.version) this.taskAck = null;
+        if (this.taskSaving) return;
+        this.showCurrentTask(this.taskAck ? this.taskAck.id : this.liveSnapshot?.task_id || null);
+    }
+
     async setCurrentTaskId(taskId) {
-        const res = await API.setCurrentTaskOnServer(taskId ? String(taskId) : "");
-        if (!res.ok) throw new Error("Could not select this task.");
+        this.showCurrentTask(taskId);
+        if (this.taskSaving) return;
+
+        // Serialize writes and skip intermediate selections during rapid clicks.
+        this.taskSaving = true;
+        this.taskSelectionError = null;
+        this.updateAnytypeWarning();
+        try {
+            let id;
+            do {
+                id = this.currentTaskId;
+                try {
+                    const result = await API.setCurrentTaskOnServer(id || "");
+                    this.taskAck = { id, version: result.task_version };
+                } catch (error) {
+                    if (this.currentTaskId === id) this.taskSelectionError = error.message;
+                }
+            } while (this.currentTaskId !== id);
+        } finally {
+            this.taskSaving = false;
+            this.syncCurrentTask();
+            this.updateAnytypeWarning();
+            this.refreshTaskDetail().catch(console.error);
+        }
     }
 
     async refreshTaskDetail() {
         const id = this.currentTaskId;
         const version = this.liveSnapshot?.task_version;
-        if (version == null) return;
+        if (version == null || this.liveSnapshot.task_id !== id || this.liveSnapshot.task_ready === false) return;
         if (!id || this.taskDetailVersion === version || this.currentView !== "tasks") return;
         if (this.taskDetailPending === version) return;
         this.taskDetailPending = version;
         try {
             const detail = await API.loadAnytypeTask(id);
-            if (!detail || this.currentTaskId !== id || this.liveSnapshot?.task_version !== version) return;
+            if (detail?.id !== id || this.currentTaskId !== id || this.liveSnapshot?.task_version !== version) return;
             this.taskDetailVersion = version;
             const index = this.lastTasks.findIndex((task) => String(task.id) === id);
-            if (index < 0) this.lastTasks = [...this.lastTasks, detail];
-            else this.lastTasks[index] = { ...this.lastTasks[index], ...detail,
-                category: this.lastTasks[index].category ?? detail.category,
-                priority: this.lastTasks[index].priority ?? detail.priority };
-            this.renderTasks(this.lastTasks);
+            const previous = this.lastTasks[index];
+            const task = { ...previous, ...detail,
+                category: previous?.category ?? detail.category ?? null,
+                priority: previous?.priority ?? detail.priority ?? null };
+            if (previous) this.lastTasks[index] = task;
+            else this.lastTasks.push(task);
+            // Most detail responses only add markdown to an existing row.
+            if (!previous || ["title", "done", "category", "priority", "allowed_app_ids", "allowed_titles"]
+                .some((key) => JSON.stringify(previous[key]) !== JSON.stringify(task[key]))) {
+                this.renderTasks(this.lastTasks);
+            }
             this.renderCurrentTask(this.lastTasks);
         } finally {
             if (this.taskDetailPending === version) this.taskDetailPending = null;
@@ -516,15 +565,7 @@ export class StateManager {
 
             if (!task) return;
 
-            button.disabled = true;
-            try {
-                await this.setCurrentTaskId(this.currentTaskId === taskId ? null : taskId);
-            } catch (error) {
-                this.anytypeError = error.message;
-                this.updateAnytypeWarning();
-            } finally {
-                button.disabled = false;
-            }
+            await this.setCurrentTaskId(this.currentTaskId === taskId ? null : taskId);
         });
 
         document.querySelectorAll(".nav-link[data-view]").forEach((link) => {
@@ -710,15 +751,7 @@ export class StateManager {
             this.renderCurrentStatus(current);
             this.updateFocusWarning(current);
         }
-        const id = snapshot.task_id || null;
-        if (this.currentTaskId !== id) {
-            this.currentTaskId = id;
-            this.taskDetailVersion = null;
-            if (this.currentView === "tasks") {
-                this.renderTasks(this.lastTasks);
-                this.renderCurrentTask(this.lastTasks);
-            }
-        }
+        this.syncCurrentTask();
         if (old?.task_error !== snapshot.task_error) this.updateAnytypeWarning();
         if (old?.task_version !== snapshot.task_version) this.refreshTaskDetail().catch(console.error);
         if (old?.data_version !== snapshot.data_version && !this.statsTimer &&

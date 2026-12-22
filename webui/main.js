@@ -1,3 +1,4 @@
+import { AgendaView } from "./views/agendaView.js";
 import { AssistantView } from "./views/assistantView.js";
 import { StateManager } from "./core/stateManager.js";
 import { TaskView } from "./views/taskView.js";
@@ -54,6 +55,7 @@ class FocusApp {
         this._anytype = new AnytypeManager(this);
         this._pomodoro = new PomodoroManager(this);
         this._behavior = new BehaviorView();
+        this._agenda = new AgendaView();
         this._assistant = new AssistantView((view) => this.setView(view));
 
         // Legacy behavior: wire pomodoro listeners immediately

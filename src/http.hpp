@@ -1,5 +1,6 @@
 #pragma once
 
+#include <string_view>
 #include <string>
 #include <functional>
 
@@ -15,3 +16,13 @@ class Http {
     static std::string Brave(const std::string &query, int count, const std::string &key);
     static std::string GetOnce(const std::string &url);
 };
+
+struct DavResponse {
+    int status;
+    std::string body, etag;
+};
+using DavRequest = std::function<DavResponse(const std::string &method, const std::string &path,
+                                             const std::string &body, const std::string &etag,
+                                             int depth)>;
+inline constexpr std::string_view NextcloudOrigin = "https://nextcloud.charlesneimog.duckdns.org";
+DavRequest NextcloudClient(const std::string &user, const std::string &password);

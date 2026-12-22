@@ -34,7 +34,7 @@ Concentrate is a Linux background service that estimates behavioral states from 
 - C++23 compiler
 - pkg-config
 - SQLite3 with optional FTS5
-- libxml2 and OpenSSL 3 development packages
+- libxml2, libical (3 or 4) and OpenSSL 3 development packages
 - Optional Vulkan headers, loader, glslc and a compatible driver
 - libsecret-1
 - dbus-1

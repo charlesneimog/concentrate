@@ -36,6 +36,7 @@ struct RecurringActivity {
 struct ActivityContext {
     std::string app;
     std::string subject; // Browser domain or an explicit editor project when available.
+    std::string route;   // Coarse browser category only.
     std::string project;
     std::string category;
     std::string task;

@@ -120,6 +120,11 @@ class SQLite {
     void MarkExported(std::int64_t id, const std::string &space, std::int64_t message, const std::string &object);
     Json Messages(std::int64_t id, int limit, int offset, bool details);
     Json Activity(double from, double to, int limit);
+    Json Accountability(double from, double to);
+    Json AccessContext(const std::string &domain, const std::string &route, const std::string &task);
+    void RecordAccess(const Json &event);
+    void AccessFeedback(const std::string &id, const std::string &feedback);
+    void ObserveTask(const std::string &space, const Json &task);
     Json Evaluations(int limit, int offset, const std::string &schedule = {});
     Json VisibilityPlan(const std::string &day, const std::string &space);
     std::int64_t SaveEvaluation(const Json &evaluation);

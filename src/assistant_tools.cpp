@@ -31,6 +31,8 @@ Registry Assistant::LocalTools(const Json &agent) {
         const auto &scopes = agent.at("tools");
         return std::ranges::find(scopes, name) != scopes.end();
     };
+    if (has("calendar") && !has("research") && m_Calendar.Connected())
+        m_Calendar.RegisterTools(registry, has("actions"));
     const auto none = Registry::Parameters(Json::object());
     const auto id = Registry::LimitArg(2147483647);
     const Json page = {{"limit", Registry::LimitArg(12)},

@@ -1,5 +1,16 @@
 import * as API from "../api/client.js";
 
+function setTaskButton(button, current) {
+    button.className = `h-7 w-7 rounded shadow-sm ${current
+        ? "bg-emerald-500 border-emerald-500 text-white"
+        : "border-gray-200 dark:border-gray-600 text-gray-400 dark:text-gray-500 hover:text-emerald-500"
+    } flex items-center justify-center transition-all`;
+    button.title = current ? "Current task" : "Set as current";
+    button.dataset.taskCurrent = String(current);
+    button.setAttribute("aria-pressed", String(current));
+    button.firstElementChild.textContent = current ? "radio_button_checked" : "radio_button_unchecked";
+}
+
 export class TaskView {
     constructor(app) {
         this.app = app;
@@ -95,6 +106,8 @@ export class TaskView {
         const container = document.getElementById("tasks-container");
         if (!container) return;
         container.innerHTML = "";
+        this.taskButtons = new Map();
+        this.currentTaskButton = null;
 
         const grouped = this.groupTasksByPriority(tasks);
 
@@ -118,7 +131,6 @@ export class TaskView {
 
             items.forEach((task) => {
                 const done = !!task.done;
-                const isCurrent = this.currentTaskId && String(task.id) === String(this.currentTaskId);
                 if (task.category === null) {
                     task.category = { select: { name: "Uncategorized", color: "red" } };
                 }
@@ -185,17 +197,10 @@ export class TaskView {
 
                 const currentBtn = document.createElement("button");
                 currentBtn.type = "button";
-                currentBtn.className = `h-7 w-7 rounded shadow-sm ${
-                    isCurrent
-                        ? "bg-emerald-500 border-emerald-500 text-white"
-                        : "border-gray-200 dark:border-gray-600 text-gray-400 dark:text-gray-500 hover:text-emerald-500"
-                } flex items-center justify-center transition-all`;
-                currentBtn.title = isCurrent ? "Current task" : "Set as current";
-                currentBtn.innerHTML = `<span class="material-symbols-outlined text-[16px]">${
-                    isCurrent ? "radio_button_checked" : "radio_button_unchecked"
-                }</span>`;
+                currentBtn.innerHTML = '<span class="material-symbols-outlined text-[16px]"></span>';
                 currentBtn.dataset.taskId = task.id;
-                currentBtn.dataset.taskCurrent = isCurrent ? "true" : "false";
+                setTaskButton(currentBtn, false);
+                this.taskButtons.set(String(task.id), currentBtn);
 
                 row.appendChild(mark);
                 row.appendChild(text);
@@ -242,22 +247,26 @@ export class TaskView {
             section.appendChild(list);
             container.appendChild(section);
         }
-        const current = (tasks || []).find((task) => String(task.id) === String(this.currentTaskId));
-        if (current?.markdown) this.renderTaskMarkdown(current);
     }
 
     renderCurrentTask(tasks) {
-        const label = document.getElementById("current-task");
-        if (!label) return;
-        const match = Array.isArray(tasks) ? tasks.find((t) => String(t.id) === String(this.currentTaskId)) : null;
-        if (!match) {
-            label.textContent = "Current task: None";
-            return;
+        const button = this.taskButtons?.get(this.currentTaskId);
+        if (this.currentTaskButton !== button) {
+            if (this.currentTaskButton) {
+                setTaskButton(this.currentTaskButton, false);
+                this.currentTaskButton.closest("li").querySelector(".task-markdown-container")?.remove();
+            }
+            if (button) setTaskButton(button, true);
+            this.currentTaskButton = button;
         }
-        label.textContent = `Current task: ${match.title || "(task)"}`;
+        const match = tasks.find((task) => String(task.id) === this.currentTaskId);
+        if (button) this.renderTaskMarkdown(match, button.closest("li"));
+        const label = document.getElementById("current-task");
+        if (label) label.textContent = match ? `Current task: ${match.title || "(task)"}` : "Current task: None";
     }
 
-    async renderTaskMarkdown(task) {
+    renderTaskMarkdown(task, taskElement) {
+        taskElement.querySelector(".task-markdown-container")?.remove();
         if (!task?.markdown) return;
 
         const markdown = task.markdown;
@@ -269,18 +278,7 @@ export class TaskView {
             .replace(/\n{3,}/g, "\n\n")
             .trim();
 
-        const taskElement = document.querySelector(`[data-task-id="${task.id}"]`);
-        if (!taskElement) {
-            console.warn(`Task element not found for task ${task.id}`);
-            return;
-        }
-
         const html = this.convertMarkdownToHtml(parsedMarkdown);
-
-        const existingContainer = taskElement.querySelector(".task-markdown-container");
-        if (existingContainer) {
-            existingContainer.remove();
-        }
 
         const markdownContainer = document.createElement("div");
         markdownContainer.className = "task-markdown-container mt-3 pt-3 border-t border-gray-100 dark:border-gray-700";

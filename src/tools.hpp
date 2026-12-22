@@ -18,6 +18,7 @@ struct Tool {
 struct Registry {
     static nlohmann::json Parameters(nlohmann::json properties,
                                      std::vector<std::string> required = {});
+    static void Validate(const nlohmann::json &schema, const nlohmann::json &args);
     static nlohmann::json StringArg(int bytes = 512);
     static nlohmann::json LimitArg(int maximum);
     std::vector<Tool> tools;

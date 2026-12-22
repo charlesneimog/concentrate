@@ -1,27 +1,19 @@
 <!doctype html>
 <html lang="en">
-    <head>
-        <meta charset="utf-8" />
-        <meta name="viewport" content="width=device-width, initial-scale=1" />
-        <title>Blocked by Concentrate</title>
-        <style>
-            :root { color-scheme: light dark; }
-            body {
-                margin: 0;
-                min-height: 100vh;
-                display: grid;
-                place-items: center;
-                font: 16px/1.6 system-ui, sans-serif;
-            }
-            main { max-width: 34rem; padding: 2rem; }
-            h1 { font-size: 2rem; line-height: 1.2; }
-        </style>
-    </head>
-    <body>
-        <main>
-            <h1>Take your attention back.</h1>
-            <p>Concentrate blocks Instagram, Facebook, and YouTube Shorts.</p>
-            <p>Regular YouTube videos, search, and subscriptions are still available.</p>
-        </main>
-    </body>
-</html>
+<head><meta charset="utf-8"><title>Intentional access · Concentrate</title>
+<link rel="stylesheet" href="policy.css"></head>
+<body><main>
+<small>Current priority</small>
+<h1 id="priority">Your current task</h1>
+<p id="recommendation"></p>
+<h2 id="activity">Checking access…</h2>
+<p id="reason"></p>
+<div class="grid" id="intentions"></div>
+<p id="status" role="status"></p>
+<nav>
+<button class="primary" id="return">Return to my current task</button>
+<button id="continue" disabled>Continue</button>
+</nav>
+<p>Your original tab stays open. You can end access from the extension menu.</p>
+<button id="options">Review policies and permissions</button>
+</main><script src="blocked.js"></script></body></html>

@@ -261,17 +261,19 @@ Json SQLite::Activity(double from, double to, int limit) {
         Statement usage(
             m_Db,
             sites
-                ? "SELECT subject,sum(min(end,?2)-max(start,?1)) AS seconds FROM "
+                ? "SELECT subject,sum(min(end,?2)-max(start,?1)) AS seconds,route FROM "
                   "behavior_observations "
-                  "WHERE end>?1 AND start<?2 AND subject<>'' GROUP BY subject ORDER BY seconds "
+                  "WHERE end>?1 AND start<?2 AND subject<>'' GROUP BY subject,route ORDER BY seconds "
                   "DESC LIMIT ?3"
                 : "SELECT app,sum(min(end,?2)-max(start,?1)) AS seconds FROM behavior_observations "
                   "WHERE end>?1 AND start<?2 AND app<>'' GROUP BY app ORDER BY seconds DESC LIMIT "
                   "?3");
         range(usage);
-        while (usage.Row())
-            data[sites ? "websites" : "applications"].push_back(
-                {{"name", usage.Text(0)}, {"seconds", usage.Number(1)}});
+        while (usage.Row()) {
+            Json entry = {{"name", usage.Text(0)}, {"seconds", usage.Number(1)}};
+            if (sites) entry["route"] = usage.Text(2);
+            data[sites ? "websites" : "applications"].push_back(entry);
+        }
     }
     Statement idle(m_Db, "SELECT sum(min(end,?2)-max(start,?1)) FROM behavior_observations WHERE "
                          "end>?1 AND start<?2 AND state=?3");
@@ -433,4 +435,154 @@ void SQLite::MarkExported(std::int64_t id, const std::string &space, std::int64_
                  {"through", message},
                  {"space", space}});
     transaction.Commit();
+}
+
+// Only the normalized category and the decision cross the extension boundary.
+// Updating a pending attempt keeps its original timestamp, task and assessment.
+void SQLite::RecordAccess(const Json &event) {
+    const auto text = [&](const char *key) { return event.value(key, ""); };
+    const auto level = event.at("level").get<int>();
+    const auto seconds = event.value("seconds", 0);
+    const auto at = event.at("at").get<double>();
+    const auto intent = text("intention"), reason = text("reason");
+    const auto id = text("id"), task = text("task");
+    if (id.empty() || id.size() > 80 || task.size() > 512 ||
+        id.find_first_not_of("0123456789abcdef-") != id.npos ||
+        task.find_first_not_of("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ.-_") != task.npos ||
+        level < 0 || level > 4 || seconds < 0 || seconds > 14400 ||
+        at > Now() + 30 || at < Now() - 86400 * 7 ||
+        (reason != "policy" && reason != "focus" && reason != "repeated" && reason != "scheduled" &&
+         reason != "expired" && reason != "authorized_rule") ||
+        (intent != "" && intent != "promotion" && intent != "research" && intent != "communication" &&
+         intent != "break" && intent != "entertainment" && intent != "other"))
+        throw std::invalid_argument("Invalid access decision.");
+    std::lock_guard lock(m_DbMutex);
+    Statement row(m_Db, R"sql(
+        INSERT INTO browser_interventions(id,at,domain,route,level,task,reason,intention,
+            abandoned,granted_seconds,overridden,evaluation)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,NULLIF(?,0))
+        ON CONFLICT(id) DO UPDATE SET intention=excluded.intention,abandoned=excluded.abandoned,
+            granted_seconds=excluded.granted_seconds,overridden=excluded.overridden
+        WHERE browser_interventions.abandoned=0 AND browser_interventions.granted_seconds=0
+    )sql");
+    row.Bind(1,id); row.Bind(2,at); row.Bind(3,text("domain")); row.Bind(4,text("route"));
+    row.Bind(5,level); row.Bind(6,task); row.Bind(7,reason); row.Bind(8,intent);
+    row.Bind(9,int(event.value("abandoned",false))); row.Bind(10,seconds);
+    row.Bind(11,int(event.value("override",false))); row.Bind(12,event.value("evaluation",std::int64_t{}));
+    row.Write();
+}
+
+void SQLite::AccessFeedback(const std::string &id, const std::string &feedback) {
+    if (feedback != "helpful" && feedback != "unnecessary" && feedback != "planned" &&
+        feedback != "progress" && feedback != "no_progress" && feedback != "")
+        throw std::invalid_argument("Invalid access feedback.");
+    std::lock_guard lock(m_DbMutex);
+    Statement row(m_Db, "UPDATE browser_interventions SET feedback=? WHERE id=?");
+    row.Bind(1,feedback); row.Bind(2,id); row.Write();
+}
+
+void SQLite::ObserveTask(const std::string &space, const Json &task) {
+    if (space.empty() || task.value("id","").empty() || !task.contains("done") || !task["done"].is_boolean()) return;
+    std::lock_guard lock(m_DbMutex);
+    Statement row(m_Db, R"sql(
+        INSERT INTO task_evidence(space,task,title,done,observed) VALUES(?,?,?,?,?)
+        ON CONFLICT(space,task) DO UPDATE SET title=excluded.title,done=excluded.done,
+            observed=CASE WHEN done!=excluded.done THEN excluded.observed ELSE observed END
+        WHERE done!=excluded.done OR title!=excluded.title
+    )sql");
+    row.Bind(1,space); row.Bind(2,task.value("id","")); row.Bind(3,task.value("title","").substr(0,240));
+    row.Bind(4,int(task.at("done").get<bool>())); row.Bind(5, Now()); row.Write();
+}
+
+Json SQLite::AccessContext(const std::string &domain, const std::string &route, const std::string &task) {
+    std::lock_guard lock(m_DbMutex);
+    const auto now = Now();
+    Json result = {{"levels",Json::array()}};
+    Statement counts(m_Db,R"sql(
+        SELECT level,count(*),sum(returned_at IS NOT NULL),sum(following IS NOT NULL),
+               sum(feedback IN ('unnecessary','planned')),sum(at>?1-1800),
+               sum(overridden),max(at)
+        FROM browser_interventions WHERE at>?1-604800 AND domain=?2 AND route=?3 GROUP BY level
+    )sql");
+    counts.Bind(1,now); counts.Bind(2,domain); counts.Bind(3,route);
+    while (counts.Row()) result["levels"].push_back({{"level",counts.Integer(0)},{"attempts",counts.Integer(1)},
+        {"returns",counts.Integer(2)},{"observed",counts.Integer(3)},{"unnecessary",counts.Integer(4)},
+        {"recent",counts.Integer(5)},{"overrides",counts.Integer(6)},{"last",counts.Number(7)}});
+    Statement eval(m_Db,R"sql(
+        SELECT id,assessment,feedback,at FROM ai_evaluations
+        WHERE schedule='focus_check' AND at>? AND error='' ORDER BY id DESC LIMIT 1
+    )sql");
+    eval.Bind(1,now-3600);
+    if (eval.Row()) {
+        auto item = Json::parse(eval.Text(1));
+        if (item.value("ai_assessed",false) && item.value("task_id","")==task && eval.Text(2).empty()) {
+            result["evaluation"] = eval.Integer(0);
+            result["evaluatedAt"] = eval.Number(3);
+            result["priority"] = item["current_priority"];
+            result["recommendation"] = item["recommendation"];
+            if (item.contains("observed") && item["observed"].value("website","")==domain &&
+                item["observed"].value("route","")==route)
+                result["consecutive"] = item.value("consecutive",0);
+        }
+    }
+    return result;
+}
+
+Json SQLite::Accountability(double from, double to) {
+    std::lock_guard lock(m_DbMutex);
+    Json result = Json::object();
+    const auto rows = [&](const char *key, const char *sql, auto convert) {
+        auto &list = result[key] = Json::array();
+        Statement row(m_Db,sql);
+        row.Bind(1,from); row.Bind(2,to);
+        while (row.Row()) list.push_back(convert(row));
+    };
+    rows("days", R"sql(
+        SELECT date(at,'unixepoch','localtime'),count(*),sum(abandoned),sum(granted_seconds>0),
+               sum(overridden),sum(feedback='progress') FROM browser_interventions
+        WHERE at>=?1 AND at<?2 GROUP BY 1 ORDER BY 1 DESC
+    )sql", [](const Statement &r) { return Json{{"day",r.Text(0)},{"attempts",r.Integer(1)},
+        {"abandoned",r.Integer(2)},{"grants",r.Integer(3)},{"overrides",r.Integer(4)},{"reported",r.Integer(5)}}; });
+    rows("levels", R"sql(
+        SELECT level,count(*),sum(following IS NOT NULL),sum(returned_at IS NOT NULL),
+               avg(returned_at-at),sum(feedback='helpful'),sum(feedback IN ('unnecessary','planned'))
+        FROM browser_interventions WHERE at>=?1 AND at<?2 GROUP BY level
+    )sql", [](const Statement &r) { return Json{{"level",r.Integer(0)},{"attempts",r.Integer(1)},
+        {"observed",r.Integer(2)},{"returns",r.Integer(3)},{"average",r.IsNull(4)?Json():Json(r.Number(4))},
+        {"helpful",r.Integer(5)},{"unnecessary",r.Integer(6)}}; });
+    rows("access", R"sql(
+        SELECT id,at,domain,route,level,task,reason,intention,abandoned,granted_seconds,overridden,
+               evaluation,following,returned_at-at,feedback FROM browser_interventions
+        WHERE at>=?1 AND at<?2 ORDER BY at DESC LIMIT 50
+    )sql", [](const Statement &r) { return Json{{"id",r.Text(0)},{"at",r.Number(1)},{"domain",r.Text(2)},
+        {"route",r.Text(3)},{"level",r.Integer(4)},{"task",r.Text(5)},{"reason",r.Text(6)},
+        {"intention",r.Text(7)},{"abandoned",bool(r.Integer(8))},{"granted_seconds",r.Integer(9)},
+        {"overridden",bool(r.Integer(10))},{"evaluation",r.Integer(11)},{"following",r.Text(12)},
+        {"return_seconds",r.IsNull(13)?Json():Json(r.Number(13))},{"feedback",r.Text(14)}}; });
+    rows("focus", R"sql(
+        SELECT o.task,coalesce(t.title,o.task),sum(min(o.end,?2)-max(o.start,?1))
+        FROM behavior_observations o LEFT JOIN task_evidence t ON t.task=o.task
+        WHERE o.end>?1 AND o.start<?2 AND o.task<>'' AND o.state IN (0,1) AND o.relevance>=0.7
+        GROUP BY o.task ORDER BY 3 DESC LIMIT 20
+    )sql", [](const Statement &r) {return Json{{"id",r.Text(0)},{"task",r.Text(1)},{"seconds",r.Number(2)}};});
+    rows("completed", "SELECT task,title,observed FROM task_evidence WHERE done=1 AND observed>=?1 AND observed<?2 ORDER BY observed DESC LIMIT 30",
+         [](const Statement &r) {return Json{{"id",r.Text(0)},{"task",r.Text(1)},{"confirmed_at",r.Number(2)}};});
+    rows("assessments", R"sql(
+        SELECT id,at,schedule,assessment,feedback FROM ai_evaluations
+        WHERE at>=?1 AND at<?2 ORDER BY id DESC LIMIT 12
+    )sql", [](const Statement &r) {
+        const auto data = Json::parse(r.Text(3));
+        return Json{{"id",r.Integer(0)},{"at",r.Number(1)},{"schedule",r.Text(2)},
+            {"alignment",data.value("plan_alignment","")},{"assessed",data.value("ai_assessed",false)},
+            {"summary",data.value("summary","").substr(0,500)},{"recommendation",data.value("recommendation","")},
+            {"progress",data.value("progress","")},{"feedback",r.Text(4)}};
+    });
+    rows("interventions", R"sql(
+        SELECT i.at,i.kind,i.outcome,f.action FROM intervention_log i
+        LEFT JOIN intervention_feedback f ON f.intervention_id=i.id
+        WHERE i.at>=?1 AND i.at<?2 ORDER BY i.at DESC LIMIT 8
+    )sql", [](const Statement &r) {return Json{{"at",r.Number(0)},
+        {"kind",InterventionName(static_cast<InterventionKind>(r.Integer(1)))},{"outcome",r.Text(2)},
+        {"feedback",r.IsNull(3)?"":FeedbackName(static_cast<FeedbackAction>(r.Integer(3)))}};});
+    return result;
 }

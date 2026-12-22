@@ -42,6 +42,10 @@
                     <span class="material-symbols-outlined dark:text-primary-dark" aria-hidden="true">forum</span>
                     <span class="text-sm dark:text-white">AI Chat</span>
                 </a>
+                <a class="nav-link flex items-center gap-3 px-3 py-2.5 rounded-lg group transition-all" href="#agenda" data-view="agenda">
+                    <span class="material-symbols-outlined dark:text-primary-dark" aria-hidden="true">calendar_month</span>
+                    <span class="text-sm dark:text-white">Agenda</span>
+                </a>
                 <a
                     class="nav-link flex items-center gap-3 px-3 py-2.5 rounded-lg group transition-all hover:bg-gray-50 dark:hover:bg-gray-700"
                     href="#"
@@ -139,12 +143,37 @@
         </aside>
         <nav aria-label="Dashboard" class="flex md:hidden flex-wrap gap-2 p-2 border-b border-gray-200 dark:border-gray-700">
             <a href="#assistant" data-view="assistant" class="nav-link rounded px-2 py-1">Chat</a>
+            <a href="#agenda" data-view="agenda" class="nav-link rounded px-2 py-1">Agenda</a>
             <a href="#tasks" data-view="tasks" class="nav-link rounded px-2 py-1">Tasks</a>
             <a href="#history" data-view="history" class="nav-link rounded px-2 py-1">History</a>
             <a href="#pomodoro" data-view="pomodoro" class="nav-link rounded px-2 py-1">Pomodoro</a>
             <a href="#behavior" data-view="behavior" class="nav-link rounded px-2 py-1">Behavior</a>
         </nav>
         <main class="flex-1 flex flex-col min-w-0 overflow-y-auto bg-white dark:bg-gray-900 relative">
+            <section id="view-agenda" class="hidden h-full min-w-0">
+                <header class="agenda-row">
+                    <div class="grow">
+                        <h2 class="text-2xl font-bold tracking-tight">Agenda</h2>
+                        <p id="agenda-status" role="status"></p>
+                    </div>
+                    <button id="agenda-sync">Sync</button>
+                    <button id="agenda-settings" class="primary">Connect Nextcloud</button>
+                </header>
+                <p id="agenda-error" role="alert" hidden></p>
+                <div class="agenda-row">
+                    <h3 class="grow font-semibold text-lg" id="agenda-heading"></h3>
+                    <button id="agenda-today">Today</button>
+                    <button id="agenda-prev" aria-label="Previous day">‹</button>
+                    <input id="agenda-date" type="date" aria-label="Choose date" min="1970-01-01" max="2199-12-31">
+                    <button id="agenda-next" aria-label="Next day">›</button>
+                </div>
+                <div class="agenda-row" id="agenda-calendars"></div>
+                <div class="agenda-row" id="agenda-all" hidden></div>
+                <div id="agenda-scroll" tabindex="0" aria-label="Full day">
+                    <div id="agenda-grid"></div>
+                </div>
+                <dialog id="agenda-dialog" aria-labelledby="agenda-title"></dialog>
+            </section>
             <div id="ai-full" class="contents"></div>
             <section id="view-assistant" class="min-w-0 h-full">
                 <header id="ai-header">
@@ -997,12 +1026,7 @@
             id="tasks-aside"
             class="w-80 hidden flex-col overflow-y-auto bg-white dark:bg-gray-800 border-l border-gray-200 dark:border-gray-700"
         >
-            <div id="ai-switch" class="flex gap-1 p-2 m-4 mb-0 rounded-xl bg-gray-100 dark:bg-gray-900 text-sm font-medium">
-                <button id="ai-show-chat" aria-pressed="true">AI Chat</button>
-                <button id="ai-show-stats" aria-pressed="false">Session Stats</button>
-            </div>
-            <div id="ai-dock"></div>
-            <div id="session-stats" class="p-6 space-y-8 bg-white dark:bg-gray-800" hidden>
+            <div id="session-stats" class="p-6 space-y-8 bg-white dark:bg-gray-800">
                 <!-- Header -->
                 <h3 class="text-base font-semibold text-gray-900 dark:text-white tracking-tight">Session Stats</h3>
 
