@@ -654,7 +654,7 @@ export class AssistantView {
                 ${input("Start hour", "start", item.start, "number")}
                 ${input("End hour, exclusive", "end", item.end, "number")}</div>
                 ${check("Enabled", "enabled", item.enabled)}
-                <p>Daily and weekly reviews run on selected days and examine the previous day or week. Focus checks review the last 15 minutes. Scheduled reviews never search online.</p>`,
+                <p>Daily and weekly reviews run on selected days and examine the previous day or week. The default focus check summarizes the last 2 hours of task activity. Scheduled reviews never search online.</p>`,
                 "Save schedule", async (data) => {
                     await request("schedule", data);
                     await this.open("Schedules");

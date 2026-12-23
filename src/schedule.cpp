@@ -400,8 +400,7 @@ void Assistant::Evaluate(const Job &job, const Json &config) {
     const auto agent = config["agents"].at(schedule.at("agent").get<std::string>());
     const bool focus = name == "focus_check" || agent["name"] == "focus_check";
     const auto end = Now();
-    const int minutes = focus                          ? 15
-                        : schedule["kind"] == "weekly" ? 10080
+    const int minutes = schedule["kind"] == "weekly" ? 10080
                         : schedule["kind"] == "daily"  ? 1440
                                                        : schedule["minutes"].get<int>();
     const auto start = end - minutes * 60;
@@ -558,6 +557,9 @@ void Assistant::Evaluate(const Job &job, const Json &config) {
             "unscheduled activity as distraction by default. Compare the current time, scheduled "
             "events, selected task, open tasks, confirmed outcomes, desktop history and objectives. "
             "Account for meetings, breaks, offline work, schedule changes, missing data and unexpected responsibilities.";
+        if (name == "focus_check")
+            instructions += " In summary, briefly describe work on the selected task during the last "
+                            "two hours, including observed progress and any blockers.";
         auto schema = EvaluationSchema();
         if (planning) {
             instructions +=

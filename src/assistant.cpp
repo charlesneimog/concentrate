@@ -11,6 +11,8 @@ using Json = nlohmann::json;
 using namespace std::chrono_literals;
 
 namespace {
+constexpr int FocusMinutes = 120;
+
 void Require(bool valid, const char *error) {
     if (!valid) {
         throw std::invalid_argument(error);
@@ -58,7 +60,10 @@ Json LocalModels() {
     for (; it != fs::recursive_directory_iterator(); it.increment(error)) {
         const auto &path = it->path();
         if (IsGGUF(path) && it->is_regular_file(error)) {
-            models.push_back({{"path", path.string()}, {"name", path.stem().string()}});
+            models.push_back({
+                {"path", path.string()       },
+                {"name", path.stem().string()}
+            });
         }
     }
     std::sort(models.begin(), models.end(), [](const Json &a, const Json &b) {
@@ -121,7 +126,12 @@ double Assistant::Now() {
 Json Assistant::Defaults() {
     Json agents = Json::object();
     auto add = [&](const char *name, const std::string &prompt, Json tools) {
-        agents[name] = {{"name", name}, {"prompt", prompt}, {"tools", tools}, {"enabled", true}};
+        agents[name] = {
+            {"name",    name  },
+            {"prompt",  prompt},
+            {"tools",   tools },
+            {"enabled", true  }
+        };
     };
     add("general", "Help with daily decisions. Use actual records for personal questions.",
         {"activity", "history", "tasks", "actions"});
@@ -162,26 +172,28 @@ Json Assistant::Defaults() {
     for (const auto *name : {"general", "daily_plan", "focus_check"}) {
         agents[name]["tools"].push_back("calendar");
     }
-    return {{"agents", agents},
-            {"model",
-             {{"path", ""},
-              {"context", 16384},
-              {"threads", 4},
-              {"gpu_layers", 0},
-              {"temperature", .7},
-              {"top_p", .95},
-              {"top_k", 40},
-              {"unload_minutes", 5},
-              {"provider", "duckduckgo"}}},
-            {"permissions",
-             {{"mode", "suggest"},
-              {"paused", false},
-              {"close", false},
-              {"allow", Json::array()},
-              {"protected", Json::array()},
-              {"objectives", ""},
-              {"cooldown", 15},
-              {"max_minutes", 60}}}};
+    return {
+        {"agents",      agents       },
+        {"model",
+         {{"path", ""},
+          {"context", 16384},
+          {"threads", 4},
+          {"gpu_layers", 0},
+          {"temperature", .7},
+          {"top_p", .95},
+          {"top_k", 40},
+          {"unload_minutes", 5},
+          {"provider", "duckduckgo"}}},
+        {"permissions",
+         {{"mode", "suggest"},
+          {"paused", false},
+          {"close", false},
+          {"allow", Json::array()},
+          {"protected", Json::array()},
+          {"objectives", ""},
+          {"cooldown", 15},
+          {"max_minutes", 60}}       }
+    };
 }
 
 ModelOptions Assistant::Options(const Json &config) {
@@ -238,19 +250,24 @@ Assistant::Assistant(SQLite &db, Anytype &anytype, std::function<void()> wake, L
     }
     if (m_Schedules.is_null()) {
         m_Schedules["focus_check"] = {
-            {"name", "focus_check"},
-            {"agent", "focus_check"},
-            {"enabled", true},
-            {"kind", "interval"},
-            {"minutes", 15},
-            {"weekdays", "12345"},
-            {"start", 9},
-            {"end", 18},
-            {"at", "09:00"},
+            {"name",      "focus_check"                                                   },
+            {"agent",     "focus_check"                                                   },
+            {"enabled",   true                                                            },
+            {"kind",      "interval"                                                      },
+            {"minutes",   FocusMinutes                                                    },
+            {"weekdays",  "12345"                                                         },
+            {"start",     9                                                               },
+            {"end",       18                                                              },
+            {"at",        "09:00"                                                         },
             {"objective", "Check current focus against tasks and professional priorities."},
-            {"last", 0}};
+            {"last",      0                                                               }
+        };
     }
     for (auto &[name, schedule] : m_Schedules.items()) {
+        if (name == "focus_check" && schedule["minutes"] != FocusMinutes) {
+            schedule["minutes"] = FocusMinutes;
+            schedule["next"] = 0;
+        }
         Schedule(name, true);
     }
     m_Db.SaveAssistantValue("schedules", m_Schedules);
@@ -271,7 +288,10 @@ void Assistant::Stop() {
         m_Cancelled = true;
         for (auto &job : m_Queue) {
             if (job.send) {
-                job.send({{"error", "Stopping"}, {"done", false}});
+                job.send({
+                    {"error", "Stopping"},
+                    {"done",  false     }
+                });
             }
         }
         m_Queue.clear();
@@ -358,8 +378,8 @@ void Assistant::Configure(const std::string &action, const Json &body) {
         if (name == "focus_check") {
             Require(
                 body["agent"] == "focus_check" && body["kind"] == "interval" &&
-                    body["minutes"] == 15,
-                "Focus checks run every 15 minutes. Configure their weekdays and active hours.");
+                    body["minutes"] == FocusMinutes,
+                "Focus checks run every 2 hours. Configure their weekdays and active hours.");
         }
         Require(m_Config.at("agents").contains(Text(body, "agent", 64)), "Unknown agent.");
         Text(body, "objective", 2048);
@@ -368,7 +388,11 @@ void Assistant::Configure(const std::string &action, const Json &body) {
         item["next"] = 0;
         m_Schedules[name] = item;
         Schedule(name, false);
-        m_Db.SaveAssistantValue("schedules", m_Schedules, {{"action", "schedule"}, {"name", name}});
+        m_Db.SaveAssistantValue("schedules", m_Schedules,
+                                {
+                                    {"action", "schedule"},
+                                    {"name",   name      }
+        });
         Cancel("schedule/" + name);
         return;
     } else {
@@ -399,7 +423,10 @@ void Assistant::Configure(const std::string &action, const Json &body) {
             }
         }
     }
-    Json audit = {{"action", action}, {"name", body.value("name", "")}};
+    Json audit = {
+        {"action", action},
+        {"name", body.value("name", "")}
+    };
     if (action == "permissions") {
         for (const char *key : {"mode", "paused", "close", "max_minutes", "allow", "protected"}) {
             audit[key] = next.at("permissions").at(key);
@@ -439,18 +466,19 @@ Json Assistant::Request(const std::string &action, const Json &body) {
                     return s["agent"] == "daily_plan" && !s.contains("visibility");
                 })) {
                 m_Schedules["daily_plan"] = {
-                    {"name", "daily_plan"},
-                    {"agent", "daily_plan"},
-                    {"enabled", true},
-                    {"kind", "daily"},
-                    {"minutes", 1440},
-                    {"weekdays", "0123456"},
-                    {"start", 0},
-                    {"end", 24},
-                    {"at", "08:00"},
-                    {"last", 0},
+                    {"name",      "daily_plan"                                                 },
+                    {"agent",     "daily_plan"                                                 },
+                    {"enabled",   true                                                         },
+                    {"kind",      "daily"                                                      },
+                    {"minutes",   1440                                                         },
+                    {"weekdays",  "0123456"                                                    },
+                    {"start",     0                                                            },
+                    {"end",       24                                                           },
+                    {"at",        "08:00"                                                      },
+                    {"last",      0                                                            },
                     {"objective",
-                     "Plan today around appointments, incomplete tasks and professional goals."}};
+                     "Plan today around appointments, incomplete tasks and professional goals."}
+                };
                 Schedule("daily_plan", false);
                 m_Db.SaveAssistantValue("schedules", m_Schedules);
                 m_Changed.notify_one();
@@ -475,13 +503,17 @@ Json Assistant::Request(const std::string &action, const Json &body) {
         const auto exchange =
             m_Db.ExportExchange(id, space, body.at("through").get<std::int64_t>());
         if (exchange.is_null()) {
-            return {{"done", true}};
+            return {
+                {"done", true}
+            };
         }
         const auto object =
             m_Anytype.ExportExchange(space, exchange.at("title"), exchange.at("object"),
                                      exchange.at("markdown"), exchange.at("replay"));
         m_Db.MarkExported(id, space, exchange.at("message"), object);
-        return {{"done", false}};
+        return {
+            {"done", false}
+        };
     }
     if (action == "messages") {
         return m_Db.Messages(id, 30, offset, true);
@@ -510,7 +542,9 @@ Json Assistant::Request(const std::string &action, const Json &body) {
             Require(Secrets::SetResearchKey(service.c_str(), key),
                     "Unlock your desktop keyring and try again.");
         }
-        return {{"configured", !Secrets::ResearchKey(service.c_str()).empty()}};
+        return {
+            {"configured", !Secrets::ResearchKey(service.c_str()).empty()}
+        };
     }
     if (action == "rule") {
         return Apply(body.at("action"), body, true);
@@ -524,16 +558,23 @@ Json Assistant::Request(const std::string &action, const Json &body) {
         return m_Rules;
     }
     if (action == "status") {
-        return {{"status", m_Status},       {"active", m_Active},
-                {"loaded", m_Loaded},       {"queued", m_Queue.size()},
-                {"schedules", m_Schedules}, {"paused", m_Config["permissions"]["paused"]}};
+        return {
+            {"status",    m_Status                         },
+            {"active",    m_Active                         },
+            {"loaded",    m_Loaded                         },
+            {"queued",    m_Queue.size()                   },
+            {"schedules", m_Schedules                      },
+            {"paused",    m_Config["permissions"]["paused"]}
+        };
     }
     if (action == "new") {
         const auto name = Text(body, "agent", 64);
         auto agent = m_Config.at("agents").at(name);
         const auto path = body.contains("model") ? ModelPath(body, "model")
                                                  : m_Config["model"]["path"].get<std::string>();
-        return {{"id", m_Db.CreateConversation(Text(body, "title", 200), path, agent)}};
+        return {
+            {"id", m_Db.CreateConversation(Text(body, "title", 200), path, agent)}
+        };
     }
     if (action == "visibility") {
         const bool enabled = body.at("enabled").get<bool>();
@@ -670,16 +711,17 @@ void Assistant::Run(std::stop_token stop) {
                             reason = "model unavailable";
                         }
                         const auto end = Now();
-                        m_Db.SaveEvaluation(
-                            {{"schedule", name},
-                             {"from", end - 900},
-                             {"to", end},
-                             {"ai_assessed", false},
-                             {"status", "not_assessed"},
-                             {"skip_reason", reason},
-                             {"summary", "AI assessment could not be performed (" + reason + ")."},
-                             {"actions", Json::array()},
-                             {"evidence", Json::array()}});
+                        m_Db.SaveEvaluation({
+                            {"schedule",    name                                                    },
+                            {"from",        end - schedule["minutes"].get<int>() * 60               },
+                            {"to",          end                                                     },
+                            {"ai_assessed", false                                                   },
+                            {"status",      "not_assessed"                                          },
+                            {"skip_reason", reason                                                  },
+                            {"summary",     "AI assessment could not be performed (" + reason + ")."},
+                            {"actions",     Json::array()                                           },
+                            {"evidence",    Json::array()                                           }
+                        });
                         Schedule(name, false);
                         m_Db.SaveAssistantValue("schedules", m_Schedules);
                         deadline = std::min(deadline, m_Deadlines.at(name));
@@ -721,16 +763,20 @@ void Assistant::Run(std::stop_token stop) {
             } catch (const std::exception &ex) {
                 error = m_Cancelled ? "Cancelled" : ex.what();
                 if (job.send) {
-                    job.send({{"error", error}});
+                    job.send({
+                        {"error", error}
+                    });
                 }
             }
             lock.lock();
             m_Active.clear();
             m_Status = error.empty() ? "Idle" : "Idle · " + error;
             if (job.send) {
-                job.send({{"done", error.empty()}});
+                job.send({
+                    {"done", error.empty()}
+                });
             }
-            if (m_Cancelled) {
+            if (automatic || m_Cancelled) {
                 m_Unload = true;
             }
             if (m_Loaded) {
@@ -797,10 +843,12 @@ void Assistant::ChatTurn(const Job &job, const Json &config) {
         return std::ranges::find(agent["tools"], scope) != agent["tools"].end();
     };
     const bool research = has("research");
-    Json meta = {{"model", options.path},
-                 {"context", options.context},
-                 {"agent", agent},
-                 {"started", Now()}};
+    Json meta = {
+        {"model",   options.path   },
+        {"context", options.context},
+        {"agent",   agent          },
+        {"started", Now()          }
+    };
     std::string answer;
     std::vector<std::string> warnings;
     try {
@@ -822,12 +870,14 @@ void Assistant::ChatTurn(const Job &job, const Json &config) {
                     "Private credential in query.");
             const auto tool = body.value("source", "web_search");
             Require(registry.Find(tool), "Unknown research source.");
-            initial = {{"name", tool},
-                       {"arguments",
-                        {{tool == "web_fetch"        ? "url"
-                          : tool == "wikipedia_read" ? "title"
-                                                     : "query",
-                          query}}}};
+            initial = {
+                {"name",      tool},
+                {"arguments",
+                 {{tool == "web_fetch"        ? "url"
+                   : tool == "wikipedia_read" ? "title"
+                                              : "query",
+                   query}}        }
+            };
         } else {
             auto rows = m_Db.Messages(id, 40, 0, false);
             if (body.value("regenerate", false) && rows.size() >= 2 &&
@@ -847,8 +897,11 @@ void Assistant::ChatTurn(const Job &job, const Json &config) {
                 }
                 budget -= bytes;
                 for (auto *row : {&reply, &user}) {
-                    history.insert(history.begin(), Json{{"role", row->at("role")},
-                                                         {"content", row->at("content")}});
+                    history.insert(history.begin(),
+                                   Json{
+                                       {"role",    row->at("role")   },
+                                       {"content", row->at("content")}
+                    });
                 }
             }
             if (has("tasks")) {
@@ -884,7 +937,9 @@ void Assistant::ChatTurn(const Job &job, const Json &config) {
             [&](const auto &delta) {
                 CheckCancelled();
                 answer += delta;
-                job.send({{"delta", delta}});
+                job.send({
+                    {"delta", delta}
+                });
             },
             [&](Json event) {
                 CheckCancelled();
@@ -896,7 +951,9 @@ void Assistant::ChatTurn(const Job &job, const Json &config) {
                 } else if (event.contains("tool")) {
                     Status("Executing " + event.at("tool").get<std::string>());
                 }
-                job.send({{"activity", event}});
+                job.send({
+                    {"activity", event}
+                });
             },
             approve, initial);
         CheckCancelled();

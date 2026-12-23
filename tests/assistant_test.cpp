@@ -119,6 +119,7 @@ void MissedSchedules() {
         weekly["weekdays"] = std::to_string((local.tm_wday + 5) % 7);
         weekly["next"] = Assistant::NextRun(weekly, now - 14 * 86400);
         schedules["interval"]["kind"] = "interval";
+        schedules["interval"]["minutes"] = 15;
         schedules["future"]["next"] = now + 3600;
         schedules["focus_check"]["enabled"] = false;
     }
@@ -157,6 +158,7 @@ void MissedSchedules() {
             auto state = status();
             return calls == 3 && state["active"] == "" && state["queued"] == 0;
         });
+        Check(status()["loaded"] == false, "automatic reviews unload immediately");
         const auto saved = db.AssistantValue("schedules");
         for (const auto *name : {"daily", "weekly", "interval"}) {
             const auto rows = db.Evaluations(2, 0, name);
@@ -170,7 +172,16 @@ void MissedSchedules() {
               "late review does not intervene outside active days");
     }
     {
+        auto saved = db.AssistantValue("schedules");
+        saved["focus_check"].update({{"enabled", true}, {"agent", "focus_check"},
+                                     {"kind", "interval"}, {"minutes", 15}, {"next", now + 900}});
+        db.SaveAssistantValue("schedules", saved);
         Assistant restarted(db, api, [] {}, loader);
+        const auto migrated = db.AssistantValue("schedules");
+        Check(migrated["focus_check"]["minutes"] == 120 &&
+                  migrated["focus_check"]["next"] >= now + 7200 &&
+                  migrated["interval"]["minutes"] == 15,
+              "replace the old focus deadline and preserve custom intervals");
         restarted.Observe(current, {}, {});
         restarted.Request("load", Json::object());
         waitUntil([&] { return restarted.Request("status", Json::object())["loaded"] == true; });
@@ -197,8 +208,12 @@ void Scheduler() {
             ++loads;
             return [&](const Json &messages, const Json &tools, const Output &out,
                        const std::string &schema) {
-                Check(messages[0]["content"].get<std::string>().contains("UTC offset"),
-                      "fresh time");
+                const auto prompt = messages[0]["content"].get<std::string>();
+                std::tm local{};
+                localtime_r(&now, &local);
+                char offset[16]{};
+                std::strftime(offset, sizeof(offset), "(%z)", &local);
+                Check(prompt.contains(offset) && prompt.contains("Unix timestamp:"), "fresh time");
                 ++calls;
                 order.push_back(schema.empty() ? "chat" : "schedule");
                 started = true;
@@ -246,7 +261,7 @@ void Scheduler() {
     };
     auto run = [&] { call("run", {{"name", "focus_check"}}); };
     auto schedule = call("status")["schedules"]["focus_check"];
-    Check(schedule["minutes"] == 15 && schedule["next"] > now, "default interval");
+    Check(schedule["minutes"] == 120 && schedule["next"] > now, "default interval");
     schedule["kind"] = "weekly";
     schedule["weekdays"] = "1";
     const auto monday = Assistant::NextRun(schedule, now);
@@ -258,6 +273,8 @@ void Scheduler() {
     run();
     idle();
     Check(calls == 0 && db.Evaluations(1, 0)[0]["status"] == "idle", "skip idle");
+    const auto review = db.Evaluations(1, 0)[0];
+    Check(review["to"].get<double>() - review["from"].get<double>() == 7200, "two-hour review");
     observe(current);
     run();
     idle();

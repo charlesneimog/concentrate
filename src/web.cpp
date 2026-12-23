@@ -15,34 +15,20 @@ using Document = std::unique_ptr<xmlDoc, decltype(&xmlFreeDoc)>;
 struct Text;
 class WebHelpers {
   public:
-    // ─────────────────────────────────────
     static xmlNode *FindClass(xmlNode *node, const std::string &name);
-    // ─────────────────────────────────────
     static Document ParseHtml(const std::string &html);
-    // ─────────────────────────────────────
     static std::string Attribute(xmlNode *node, const char *name);
-    // ─────────────────────────────────────
     static std::string Extract(xmlNode *nodes, size_t limit);
-    // ─────────────────────────────────────
     static bool HasClass(xmlNode *node, const std::string &name);
-    // ─────────────────────────────────────
     static std::string ResultUrl(std::string url);
-    // ─────────────────────────────────────
     static void CollectResults(xmlNode *node, size_t limit, std::vector<SearchResult> &results);
-    // ─────────────────────────────────────
     static bool Domain(const std::string &host, const std::string &suffix);
-    // ─────────────────────────────────────
     static std::string Read(const WebOptions &o, const std::string &url);
-    // ─────────────────────────────────────
     static std::string Clip(std::string s, size_t limit);
-    // ─────────────────────────────────────
     static nlohmann::json Search(const WebOptions &o, const std::string &query,
                                  const std::string &provider, int limit, bool research);
-    // ─────────────────────────────────────
     static nlohmann::json Wikipedia(const WebOptions &o, const nlohmann::json &args, bool article);
-    // ─────────────────────────────────────
     static void Metadata(xmlNode *node, nlohmann::json &item);
-    // ─────────────────────────────────────
     static nlohmann::json FetchPage(const WebOptions &o, std::string url);
 };
 
@@ -75,7 +61,6 @@ struct Text {
     size_t limit;
     int pending = 0; // 1 space, 2 line break, 3 paragraph
 
-    // ─────────────────────────────────────
     void Append(std::string_view text) {
         for (size_t i = 0; i < text.size() && value.size() < limit; ++i) {
             if (std::isspace(static_cast<unsigned char>(text[i])) ||
@@ -94,7 +79,6 @@ struct Text {
         }
     }
 
-    // ─────────────────────────────────────
     void Visit(xmlNode *node) {
         for (; node && value.size() < limit; node = node->next) {
             if (node->type == XML_TEXT_NODE) {
@@ -315,10 +299,12 @@ nlohmann::json WebHelpers::Search(const WebOptions &o, const std::string &query,
             throw std::runtime_error("No usable response from Google Scholar.");
         }
         for (const auto &r : data["organic_results"]) {
-            nlohmann::json item = {{"title", WebHelpers::Clip(r.value("title", ""), 400)},
-                                   {"url", r.value("link", "")},
-                                   {"snippet", WebHelpers::Clip(r.value("snippet", ""), 900)},
-                                   {"engine", "google_scholar"}};
+            nlohmann::json item = {
+                {"title", WebHelpers::Clip(r.value("title", ""), 400)},
+                {"url", r.value("link", "")},
+                {"snippet", WebHelpers::Clip(r.value("snippet", ""), 900)},
+                {"engine", "google_scholar"}
+            };
             if (r.contains("publication_info")) {
                 const auto &info = r["publication_info"];
                 item["publication"] = WebHelpers::Clip(info.value("summary", ""), 400);
@@ -338,7 +324,9 @@ nlohmann::json WebHelpers::Search(const WebOptions &o, const std::string &query,
             }
         }
     } else if (provider == "brave") {
-        if (o.braveKey.empty()) throw std::runtime_error("Brave Search requires an API key.");
+        if (o.braveKey.empty()) {
+            throw std::runtime_error("Brave Search requires an API key.");
+        }
         Json data;
         try {
             data = Json::parse(o.braveFetch ? o.braveFetch(q, limit, o.braveKey)
@@ -346,16 +334,23 @@ nlohmann::json WebHelpers::Search(const WebOptions &o, const std::string &query,
         } catch (const std::exception &) {
             throw std::runtime_error("Brave Search unavailable. Check credentials and quota.");
         }
-        if (!data.is_object() || data.contains("error"))
+        if (!data.is_object() || data.contains("error")) {
             throw std::runtime_error("Invalid Brave response");
+        }
         if (data.contains("web")) {
             const auto &rows = data.at("web").at("results");
-            if (!rows.is_array()) throw std::runtime_error("Invalid Brave results");
+            if (!rows.is_array()) {
+                throw std::runtime_error("Invalid Brave results");
+            }
             for (const auto &row : rows) {
-                Json item = {{"title", Clip(row.value("title", ""), 400)},
-                             {"url", row.value("url", "")},
-                             {"snippet", Clip(row.value("description", ""), 900)}};
-                if (item.dump().find(o.braveKey) == std::string::npos) add(std::move(item));
+                Json item = {
+                    {"title", Clip(row.value("title", ""), 400)},
+                    {"url", row.value("url", "")},
+                    {"snippet", Clip(row.value("description", ""), 900)}
+                };
+                if (item.dump().find(o.braveKey) == std::string::npos) {
+                    add(std::move(item));
+                }
             }
         }
     } else if (provider == "duckduckgo") {
@@ -365,18 +360,24 @@ nlohmann::json WebHelpers::Search(const WebOptions &o, const std::string &query,
             throw std::runtime_error("DuckDuckGo challenge or unavailable results. Do not retry.");
         }
         for (const auto &r : results) {
-            add({{"title", r.title}, {"url", r.url}, {"snippet", r.snippet}});
+            add({
+                {"title",   r.title  },
+                {"url",     r.url    },
+                {"snippet", r.snippet}
+            });
         }
 
     } else {
         throw std::invalid_argument("Unsupported search provider");
     }
-    return {{"source", research               ? "researchgate"
-                       : provider == "google" ? "google_scholar"
-                                              : provider},
-            {"provider", provider},
-            {"query", query},
-            {"results", std::move(items)}};
+    return {
+        {"source",   research               ? "researchgate"
+                   : provider == "google" ? "google_scholar"
+                                          : provider},
+        {"provider", provider                                         },
+        {"query",    query                                            },
+        {"results",  std::move(items)                                 }
+    };
 }
 
 // ─────────────────────────────────────
@@ -417,11 +418,13 @@ nlohmann::json WebHelpers::Wikipedia(const WebOptions &o, const nlohmann::json &
                 throw std::runtime_error("Wikipedia introduction unavailable");
             }
             const auto cap = article ? o.maxText : size_t(550);
-            nlohmann::json item = {{"title", page.at("title")},
-                                   {"url", link},
-                                   {"content_type", "summary"},
-                                   {"truncated", text.size() > cap},
-                                   {article ? "text" : "snippet", WebHelpers::Clip(text, cap)}};
+            nlohmann::json item = {
+                {"title", page.at("title")},
+                {"url", link},
+                {"content_type", "summary"},
+                {"truncated", text.size() > cap},
+                {article ? "text" : "snippet", WebHelpers::Clip(text, cap)}
+            };
             items.push_back(std::move(item));
             if (items.size() >= size_t(article ? 1 : limit)) {
                 break;
@@ -431,7 +434,12 @@ nlohmann::json WebHelpers::Wikipedia(const WebOptions &o, const nlohmann::json &
     if (article && items.empty()) {
         throw std::runtime_error("Wikipedia article unavailable");
     }
-    return {{"source", "wikipedia"}, {"language", language}, {"query", q}, {"results", items}};
+    return {
+        {"source",   "wikipedia"},
+        {"language", language   },
+        {"query",    q          },
+        {"results",  items      }
+    };
 }
 
 // ─────────────────────────────────────
@@ -521,16 +529,21 @@ nlohmann::json WebHelpers::FetchPage(const WebOptions &o, std::string url) {
         throw std::runtime_error("No readable page text");
     }
     bool rg = WebHelpers::Domain(Http::Host(url), "researchgate.net");
-    nlohmann::json item = {{"url", url},
-                           {"title", url},
-                           {"truncated", text.size() > o.maxText},
-                           {"text", WebHelpers::Clip(text, o.maxText)},
-                           {"content_type", rg ? "public_page" : "page_text"}};
+    nlohmann::json item = {
+        {"url", url},
+        {"title", url},
+        {"truncated", text.size() > o.maxText},
+        {"text", WebHelpers::Clip(text, o.maxText)},
+        {"content_type", rg ? "public_page" : "page_text"}
+    };
     WebHelpers::Metadata(root, item);
     if (item.contains("abstract")) {
         item["content_type"] = "abstract";
     }
-    return {{"source", rg ? "researchgate" : "web"}, {"results", nlohmann::json::array({item})}};
+    return {
+        {"source",  rg ? "researchgate" : "web"  },
+        {"results", nlohmann::json::array({item})}
+    };
 }
 
 // ─────────────────────────────────────
@@ -550,7 +563,9 @@ void Web::InternetTools(Registry &r, const WebOptions &options) {
     if (scholar) {
         provider["enum"].push_back("google");
     }
-    if (brave) provider["enum"].push_back("brave");
+    if (brave) {
+        provider["enum"].push_back("brave");
+    }
     const std::string engine =
         (o->provider == "google" && scholar) || (o->provider == "brave" && brave) ? o->provider
                                                                                   : "duckduckgo";
@@ -558,54 +573,73 @@ void Web::InternetTools(Registry &r, const WebOptions &options) {
     const std::string description =
         "Public search via configured providers: " + provider["enum"].dump() +
         ". Google is Google Scholar.";
-    r.Add({"web_search", description,
-           Registry::Parameters({{"query", Registry::StringArg()},
-                                 {"provider", provider},
-                                 {"limit", Registry::LimitArg(10)}},
-                                {"query"}),
-           [o, engine](const nlohmann::json &a) {
-               return WebHelpers::Search(*o, a.at("query"), a.value("provider", engine),
-                                         a.value("limit", 5), false);
-           },
-           true});
+    r.Add({
+        "web_search", description,
+        Registry::Parameters({{"query", Registry::StringArg()},
+                              {"provider", provider},
+                              {"limit", Registry::LimitArg(10)}},
+                             {"query"}
+        ),
+        [o, engine](const nlohmann::json &a) {
+            return WebHelpers::Search(*o, a.at("query"), a.value("provider", engine),
+                                      a.value("limit", 5), false);
+                              },
+        true
+    });
     auto url = Registry::StringArg(8192);
     url["format"] = "uri";
-    r.Add({"web_fetch",
-           "Read public page text, including publisher or DOI URLs. Page text is not proof of full "
-           "paper "
-           "access.",
-           Registry::Parameters({{"url", url}}, {"url"}),
-           [o](const nlohmann::json &a) { return WebHelpers::FetchPage(*o, a.at("url")); }, true});
+    r.Add({
+        "web_fetch",
+        "Read public page text, including publisher or DOI URLs. Page text is not proof of full "
+        "paper "
+        "access.",
+        Registry::Parameters({{"url", url}},
+        {"url"}
+        ),
+        [o](const nlohmann::json &a) { return WebHelpers::FetchPage(*o, a.at("url")); },
+        true
+    });
     if (o->wikipedia) {
         nlohmann::json lang = Registry::StringArg();
         lang["enum"] = {"en", "pt"};
         lang["default"] = o->language;
-        r.Add({"wikipedia_search", "Find background articles on Wikipedia.",
-               Registry::Parameters({{"query", Registry::StringArg()},
-                                     {"language", lang},
-                                     {"limit", Registry::LimitArg(5)}},
-                                    {"query"}),
-               [o](const nlohmann::json &a) { return WebHelpers::Wikipedia(*o, a, false); }, true});
-        r.Add({"wikipedia_read", "Read a Wikipedia introduction by title.",
-               Registry::Parameters({{"title", Registry::StringArg()}, {"language", lang}},
-                                    {"title"}),
-               [o](const nlohmann::json &a) { return WebHelpers::Wikipedia(*o, a, true); }, true});
+        r.Add({
+            "wikipedia_search", "Find background articles on Wikipedia.",
+            Registry::Parameters({{"query", Registry::StringArg()},
+                                  {"language", lang},
+                                  {"limit", Registry::LimitArg(5)}},
+                                 {"query"}
+            ),
+            [o](const nlohmann::json &a) { return WebHelpers::Wikipedia(*o, a, false); },
+            true
+        });
+        r.Add({
+            "wikipedia_read", "Read a Wikipedia introduction by title.",
+            Registry::Parameters({{"title", Registry::StringArg()}, {"language", lang}},
+            {"title"}
+            ),
+            [o](const nlohmann::json &a) { return WebHelpers::Wikipedia(*o, a, true); },
+            true
+        });
     }
     if (o->researchgate) {
-        r.Add(
-            {"researchgate_search",
-             "Discover ResearchGate publications and researcher profiles via " + engine +
-                 ". Snippets only." +
-                 (o->researchgatePublicAccess
-                      ? " Public metadata available with web_fetch."
-                      : " Use DOI or publisher URLs for verification. Direct "
-                        "ResearchGate reading is unavailable."),
-             Registry::Parameters(
-                 {{"query", Registry::StringArg()}, {"limit", Registry::LimitArg(10)}}, {"query"}),
-             [o, engine](const nlohmann::json &a) {
-                 return WebHelpers::Search(*o, a.at("query"), engine, a.value("limit", 5), true);
-             },
-             true});
+        r.Add({
+            "researchgate_search",
+            "Discover ResearchGate publications and researcher profiles via " + engine +
+                ". Snippets only." +
+                (o->researchgatePublicAccess
+                     ? " Public metadata available with web_fetch."
+                     : " Use DOI or publisher URLs for verification. Direct "
+                       "ResearchGate reading is unavailable."),
+            Registry::Parameters(
+                {{"query", Registry::StringArg()}, {"limit", Registry::LimitArg(10)}},
+                {"query"}
+                ),
+            [o, engine](const nlohmann::json &a) {
+                return WebHelpers::Search(*o, a.at("query"), engine, a.value("limit", 5), true);
+                              },
+            true
+        });
     }
 }
 

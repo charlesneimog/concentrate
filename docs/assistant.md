@@ -49,7 +49,7 @@ build/vulkan/concentrate
 Set GPU layers to −1 for full offload or a smaller positive count for partial
 offload. Zero uses CPU layers. Context, sampling, thread count and idle unload
 are configurable. The default unload delay is five minutes. Zero unloads after
-each request.
+each request. Automatic reviews always unload the model immediately after finishing.
 
 The dashboard uses the existing loopback server, with JSON POST requests under
 `/api/v1/ai/` and a newline-delimited response to `chat`. The native
@@ -61,7 +61,7 @@ before the next request begins. Cancellation during an external request may
 wait for its timeout. The worker sleeps between deadlines and shuts down
 before its dependencies.
 
-The default `focus_check` runs every 15 minutes on Monday through Friday from
+The default `focus_check` runs every two hours on Monday through Friday from
 09:00 to 18:00 local time once a model path is saved. Weekdays use 0 for Sunday.
 Intervals use a monotonic clock while running. Daily and weekly entries use
 local calendar time and the selected weekdays. Set one weekday for a once-weekly
@@ -75,7 +75,7 @@ time it runs. Daily and weekly reviews can catch up outside working hours
 without sending notifications or applying actions. Interval checks stay within
 their configured hours. The next daily or weekly run keeps its original time.
 
-Checks use a 15-minute window, the active task and window, recorded usage,
+Focus checks summarize the last two hours using the active task and window, recorded usage,
 rules, goals, recent assessments and available Anytype tasks. The dashboard
 collects browser subjects via the extensions. App and site totals, idle time
 and Pomodoro segments depend on recorded behavior observations. Data can lag
