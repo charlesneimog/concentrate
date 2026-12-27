@@ -10,19 +10,6 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 set(SPDLOG_BUILD_SHARED OFF)
 
-# ╭──────────────────────────────────────╮
-# │                 CPM                  │
-# ╰──────────────────────────────────────╯
-set(CPM_FILE ${CMAKE_BINARY_DIR}/CPM.cmake)
-set(CPM_VERSION "0.42.0")
-if(NOT EXISTS "${CPM_FILE}")
-    file(DOWNLOAD "https://github.com/cpm-cmake/CPM.cmake/releases/download/v${CPM_VERSION}/CPM.cmake" ${CPM_FILE})
-endif()
-include(${CPM_FILE})
-
-# ╭──────────────────────────────────────╮
-# │             Dependencies             │
-# ╰──────────────────────────────────────╯
 find_package(SQLite3 REQUIRED)
 find_package(PkgConfig REQUIRED)
 find_package(LibXml2 REQUIRED)
@@ -45,40 +32,23 @@ add_custom_command(
     COMMAND "${WAYLAND_SCANNER}" private-code "${IDLE_PROTOCOL}" "${IDLE_PROTOCOL_SOURCE}"
     DEPENDS "${IDLE_PROTOCOL}"
     VERBATIM)
-# Share llama.cpp's HTTP and JSON dependencies to avoid conflicting ABIs.
-include(FetchContent)
-option(GGML_VULKAN "Enable Vulkan acceleration" ON)
-set(BUILD_SHARED_LIBS OFF)
-set(LLAMA_BUILD_COMMON ON)
-set(LLAMA_SUBPROCESS OFF)
-foreach(component TESTS EXAMPLES TOOLS SERVER APP UI)
-    set(LLAMA_BUILD_${component} OFF)
-endforeach()
-FetchContent_Declare(
-    SPIRV-Headers
-    URL https://codeload.github.com/KhronosGroup/SPIRV-Headers/tar.gz/04fd3caa1e8267e4d95c806cad901181728e1006
-    URL_HASH SHA256=392f4801409aad9c4f1b77745f179952fd6264e4c8bd0fc1bc45dfa6807bf6d0
-    OVERRIDE_FIND_PACKAGE)
-
-# Pinned master revision with build-time Vulkan shaders and the Qwen tool parser.
-cpmaddpackage(
-    NAME
-    llama_cpp
-    URL
-    https://codeload.github.com/ggml-org/llama.cpp/tar.gz/6f5774124ce763d9d8bd6dc31a5e6dc5fb17df60
-    URL_HASH
-    SHA256=b722edde881fbc4aaa290d8b41938b32a70f43b71968b649fd0436539dea8d6e
-    EXCLUDE_FROM_ALL
-    YES)
-
-# These archives contain prebuilt browser scripts. No package manager runs at build time.
-FetchContent_Declare(
-    markdown
-    URL https://registry.npmjs.org/markdown-it/-/markdown-it-15.1.1.tgz
-    URL_HASH SHA256=bf4a4bb6e1f38ee8fc65e9f0b39d38a81e688c8892afef094cfab8c919758781)
-FetchContent_MakeAvailable(markdown)
-set(MARKDOWN_JS "${markdown_SOURCE_DIR}/dist/browser/markdown-it.umd.min.js")
-cpmaddpackage("gh:gabime/spdlog@1.17.0")
+# Standalone application dependencies. The optional model worker is a separate target.
+find_package(Threads REQUIRED)
+find_package(spdlog CONFIG REQUIRED)
+find_package(nlohmann_json CONFIG REQUIRED)
+add_library(cpp-httplib STATIC vendor/cpp-httplib/httplib.cpp)
+target_include_directories(cpp-httplib SYSTEM PUBLIC vendor/cpp-httplib)
+target_compile_definitions(cpp-httplib PUBLIC CPPHTTPLIB_OPENSSL_SUPPORT)
+target_link_libraries(cpp-httplib PUBLIC Threads::Threads OpenSSL::SSL OpenSSL::Crypto)
+set(markdown_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/vendor/markdown-it")
+set(MARKDOWN_JS "${markdown_SOURCE_DIR}/markdown-it.umd.min.js")
+include(CTest)
+add_subdirectory(src/tools)
+option(CONCENTRATE_QWEN_FAST "Build the local Qwen worker" ON)
+if(CONCENTRATE_QWEN_FAST)
+    add_subdirectory(src/worker/engine)
+    add_subdirectory(src/worker)
+endif()
 
 # ╭──────────────────────────────────────╮
 # │            get libsecret             │
@@ -102,6 +72,7 @@ add_library(
     src/web.cpp
     src/http.cpp
     src/embedded.cpp
+    src/attached_tools.cpp
     src/context_analyzer.cpp
     src/behavior.cpp
     src/behavior_store.cpp
@@ -180,7 +151,7 @@ add_dependencies(concentrate webfiles tailwindcss)
 
 target_include_directories(
     concentrate_core
-    PUBLIC src ${PC_DBUS_INCLUDE_DIRS} ${llama_cpp_SOURCE_DIR}/vendor/cpp-httplib
+    PUBLIC src ${PC_DBUS_INCLUDE_DIRS}
     PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
 target_link_directories(concentrate_core PUBLIC ${PC_DBUS_LIBRARY_DIRS})
 target_compile_options(concentrate_core PRIVATE ${PC_DBUS_CFLAGS_OTHER})
@@ -191,18 +162,21 @@ else()
 endif()
 target_link_libraries(
     concentrate_core
-    PRIVATE llama-common LibXml2::LibXml2 PkgConfig::ICAL
+    PRIVATE concentrate_tools LibXml2::LibXml2 PkgConfig::ICAL
     PUBLIC cpp-httplib
-           vendor::nlohmann
+           nlohmann_json::nlohmann_json
            ${CONCENTRATE_SQLITE_TARGET}
            PkgConfig::WAYLAND_CLIENT
-           spdlog
+           spdlog::spdlog
            ${PC_LIBSECRET_LIBRARIES}
            ${PC_DBUS_LIBRARIES})
 target_link_libraries(concentrate PRIVATE concentrate_core)
 target_compile_definitions(concentrate PRIVATE CONCENTRATE_VERSION="v${PROJECT_VERSION}")
 
-include(CTest)
+if(TARGET concentrate-qwen)
+    add_dependencies(concentrate concentrate-qwen)
+    target_compile_definitions(concentrate_core PRIVATE CONCENTRATE_QWEN_FAST)
+endif()
 if(BUILD_TESTING)
     add_executable(calendar-tests tests/calendar_test.cpp)
     target_link_libraries(calendar-tests PRIVATE concentrate_core)
@@ -210,10 +184,18 @@ if(BUILD_TESTING)
     find_program(NODE_EXECUTABLE node)
     if(NODE_EXECUTABLE)
         add_test(NAME concentrate-agenda COMMAND ${NODE_EXECUTABLE} --test ${CMAKE_SOURCE_DIR}/tests/agenda.test.mjs)
-        add_test(NAME concentrate-task-selection COMMAND ${NODE_EXECUTABLE} --test ${CMAKE_SOURCE_DIR}/tests/task-selection.test.mjs)
+        add_test(NAME concentrate-task-selection COMMAND ${NODE_EXECUTABLE} --test
+                                                         ${CMAKE_SOURCE_DIR}/tests/task-selection.test.mjs)
     endif()
+    add_executable(web-turn-tests tests/web_turn_test.cpp)
+    target_link_libraries(web-turn-tests PRIVATE concentrate_core)
+    target_compile_options(web-turn-tests PRIVATE -UNDEBUG)
+    add_test(NAME concentrate-web-turn COMMAND web-turn-tests)
     add_executable(assistant-tests tests/assistant_test.cpp)
     target_link_libraries(assistant-tests PRIVATE concentrate_core)
+    if(TARGET concentrate-qwen)
+        add_dependencies(assistant-tests concentrate-qwen)
+    endif()
     add_test(NAME concentrate-assistant COMMAND assistant-tests)
     add_executable(concentrate-tests tests/behavior_test.cpp tests/anytype_test.cpp tests/semimarkov_test.cpp)
     target_link_libraries(concentrate-tests PRIVATE concentrate_core)

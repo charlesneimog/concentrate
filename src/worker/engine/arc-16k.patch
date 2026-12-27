@@ -1,0 +1,366 @@
+--- a/shaders/attention.comp
++++ b/shaders/attention.comp
+@@ -79,10 +79,10 @@
+         denom+=e;
+     }
+     denom=reduce(denom,false);
+-    if(I==0)z[SCORE+8192]=denom;
++    if(I==0)z[SCORE+ATT_CAPACITY]=denom;
+ }
+ #else
+-layout(constant_id=4) const uint CONTEXT_CAPACITY=8192u;
++layout(constant_id=4) const uint CONTEXT_CAPACITY=ATT_CAPACITY;
+ void main(){
+     uint j=G*128+I;
+     uint off=KV_VALUE_OFFSET(CONTEXT_CAPACITY)+(pc.head/8)*256+j;
+@@ -107,7 +107,7 @@
+     for(uint r=0;r<TILE;r++)if(T+r<pc.n){
+         uint score=SCORE+r*(SLOT/4);
+         for(uint t=LEN;t<LEN+r;t++)acc[r]+=z[score+t]*l[off+512*t];
+-        vec4 den=z[score+8192];
++        vec4 den=z[score+ATT_CAPACITY];
+         for(uint h=0;h<4;h++){
+             uint head=pc.head+h;
+             float gate=v[AT+r*SLOT+SQ+512*head+256+j];
+--- a/shaders/layer.comp
++++ b/shaders/layer.comp
+@@ -182,7 +182,7 @@
+ }
+ #endif
+ #if defined(ROPE_OP) || defined(ATT_OP)
+-layout(constant_id=4) const uint CONTEXT_CAPACITY=8192u;
++layout(constant_id=4) const uint CONTEXT_CAPACITY=ATT_CAPACITY;
+ #endif
+ #ifdef ROPE_OP
+ // 16 query heads interleaved with gates, followed by 2 K and 2 V heads.
+@@ -213,51 +213,63 @@
+ #endif
+ #ifdef ATT_OP
+ // Compute softmax over the causal prefix only. No access to future tokens.
+-shared float scores[CONTEXT_CAPACITY];
++// Two bounded softmax tiles avoid exceeding shared memory at 16K.
++const uint CHUNK = 8192;
++shared float scores[CHUNK];
+ shared float query[256];
+ void main() {
+     uint len = uint(v[POS_WORD]) + T + 1, p = AT + SQ + 512 * H, kv = 256 * (H / 8);
+     query[I] = v[p + I];
+     query[128 + I] = v[p + 128 + I];
+     barrier();
+-    float top = -3.402823e38;
+-    for (uint t = I; t < len; t += 128) {
+-        float s = 0;
+-        // Load independent keys ahead of the serial FP32 accumulation.
+-        for (uint j = 0; j < 256; j += 16) {
+-            float keys[16];
+-            for (uint k = 0; k < 16; k++) keys[k] = l[KC + 512 * t + kv + j + k];
+-            for (uint k = 0; k < 16; k++) s += query[j + k] * keys[k];
++    vec2 numer = vec2(0);
++    float peak = -3.402823e38, total = 0;
++    for (uint base = 0; base < len; base += CHUNK) {
++        uint live = min(CHUNK, len - base);
++        float top = -3.402823e38;
++        for (uint t = I; t < live; t += 128) {
++            float s = 0;
++            // Load independent keys ahead of the serial FP32 accumulation.
++            for (uint j = 0; j < 256; j += 16) {
++                float keys[16];
++                for (uint k = 0; k < 16; k++) keys[k] = l[KC + 512 * (base + t) + kv + j + k];
++                for (uint k = 0; k < 16; k++) s += query[j + k] * keys[k];
++            }
++            scores[t] = s / 16.0;
++            top = max(top, scores[t]);
+         }
+-        scores[t] = s / 16.0;
+-        top = max(top, scores[t]);
+-    }
+-    top = reduce(top, true);
+-    float denom = 0;
+-    for (uint t = I; t < len; t += 128) {
+-        scores[t] = exp(scores[t] - top);
+-        denom += scores[t];
+-    }
+-    denom = sum(denom);
+-    // One probability feeds both halves of this head.
+-    uint off = KV_VALUE_OFFSET(CONTEXT_CAPACITY) + kv + I;
+-    vec2 y = vec2(0);
+-    uint t = 0;
+-    for (; t + 8 <= len; t += 8) {
+-        vec2 values[8];
+-        for (uint k = 0; k < 8; k++) {
+-            uint a = off + 512 * (t + k);
+-            values[k] = vec2(l[a], l[a + 128]);
++        top = max(peak, reduce(top, true));
++        float denom = 0;
++        for (uint t = I; t < live; t += 128) {
++            scores[t] = exp(scores[t] - top);
++            denom += scores[t];
+         }
+-        for (uint k = 0; k < 8; k++) y += scores[t + k] * values[k];
+-    }
+-    for (; t < len; t++) {
+-        uint a = off + 512 * t;
+-        y += scores[t] * vec2(l[a], l[a + 128]);
++        denom = sum(denom);
++        // One probability feeds both halves of this head.
++        uint off = KV_VALUE_OFFSET(CONTEXT_CAPACITY) + base * 512 + kv + I;
++        vec2 y = vec2(0);
++        uint t = 0;
++        for (; t + 8 <= live; t += 8) {
++            vec2 values[8];
++            for (uint k = 0; k < 8; k++) {
++                uint a = off + 512 * (t + k);
++                values[k] = vec2(l[a], l[a + 128]);
++            }
++            for (uint k = 0; k < 8; k++) y += scores[t + k] * values[k];
++        }
++        for (; t < live; t++) {
++            uint a = off + 512 * t;
++            y += scores[t] * vec2(l[a], l[a + 128]);
++        }
++        float adjust = base == 0 ? 0.0 : exp(peak - top);
++        numer = numer * adjust + y;
++        total = total * adjust + denom;
++        peak = top;
++        barrier();
+     }
+     for (uint k = 0; k < 2; k++) {
+         uint j = I + 128 * k;
+-        v[AT + SZ + 256 * H + j] = y[k] * sigmoid(v[p + 256 + j]) / denom;
++        v[AT + SZ + 256 * H + j] = numer[k] * sigmoid(v[p + 256 + j]) / total;
+     }
+ }
+ #endif
+--- a/src/engine.h
++++ b/src/engine.h
+@@ -1,5 +1,5 @@
+ #pragma once
+-// Qwen3.5/3.6-35B-A3B in C and Vulkan. Run in the directory containing the SPIR-V files.
++// Qwen3.5/3.6-35B-A3B in C and Vulkan. SPIR-V is embedded in the library.
+ #include <vulkan/vulkan.h>
+ #include <omp.h>
+ #define PCRE2_CODE_UNIT_WIDTH 8
+--- a/src/gpu/context.h
++++ b/src/gpu/context.h
+@@ -1,30 +1,6 @@
+-#ifndef QWEN_CONTEXT_H
+-#define QWEN_CONTEXT_H
+-#include <stdint.h>
+-#include <stdlib.h>
+-
+-enum {
+-    QWEN_CONTEXT_MAX = 16384,
+-    QWEN_CONTEXT_MIN = 1024
+-};
+-
+-// Attention dispatch dimensions use 32/128-position tiles. Restrict the
+-// runtime capacity to integral 128-position tiles.
+-static int qwen_context_size(const char *s) {
+-    if (!s) {
+-        return QWEN_CONTEXT_MAX;
+-    }
+-    char *end;
+-    long n = strtol(s, &end, 10);
+-    if (!*s || *end || n < QWEN_CONTEXT_MIN || n > QWEN_CONTEXT_MAX || n % 128) {
+-        return 0;
+-    }
+-    return (int)n;
+-}
+-
+-// 10 attention layers with two 512-float KV planes, plus the transposed
+-// key scratch in the arena. All values remain FP32.
+-static uint64_t qwen_context_bytes(int capacity) {
+-    return (uint64_t)capacity * 21 * 512 * sizeof(float);
+-}
+-#endif
++#pragma once
++#include "slots.h"
++// A single capacity for the host KV planes, GLSL score scratch and token budget.
++enum { QWEN_CONTEXT_MAX = ATT_CAPACITY };
++_Static_assert(SO + 4 * (ATT_CAPACITY + 1) <= SLOT, "tiled attention must fit in a token slot");
++_Static_assert(ATT_CAPACITY % 128 == 0, "attention tile alignment");
+--- a/src/gpu/gpu.h
++++ b/src/gpu/gpu.h
+@@ -1,5 +1,5 @@
+ #pragma once
+-// Vulkan compute backend. Included once by main.c after the GGUF decoder.
++// Vulkan compute backend. Included once by the inference library after the GGUF decoder.
+ // The input, gate, up and output ranges share a coherent mapped buffer.
+ #include "slots.h"
+ #include "embedded_shaders.h"
+@@ -37,8 +37,8 @@
+ static unsigned width=1, arena_batch=MAX_BATCH;
+ static VkPipeline tiles[3], gemm[3];
+ static int use_gemm;
+-// Arc defaults, overridable by both CLI and benchmark binaries.
+-enum { DEFAULT_BATCH=512, DEFAULT_THREADS=6, PREFILL_WG=128, PREFILL_TILE=8,
++// Arc defaults. QWEN_BATCH sets temporary prompt storage, independent of context.
++enum { DEFAULT_BATCH=128, DEFAULT_THREADS=6, PREFILL_WG=128, PREFILL_TILE=8,
+        EXPERT_BIN=3, ATTENTION_TILE=2, DELTA_ROWS=4 };
+ static unsigned gemm_wg=PREFILL_WG,gemm_tile=PREFILL_TILE,gemm_direct;
+ static const char *tile_shader;
+@@ -288,7 +288,7 @@
+     const char *s = getenv(name);
+ 
+     if (!s) {
+-        return !strcmp(name, "QWEN_TOOLS");
++        return 0;
+     }
+ 
+     return !strcmp(s, "1");
+@@ -298,10 +298,10 @@
+ 
+ 
+ static void gpu_init(void) {
+-    context_capacity=qwen_context_size(getenv("QWEN_CONTEXT"));
+-    if(!context_capacity)fail("QWEN_CONTEXT: 1024..8192, multiple of 128");
+-    fprintf(stderr,"Context: %d tokens (%.1f MiB less KV/scratch than 8192)\n",
+-        context_capacity,(qwen_context_bytes(CTX)-qwen_context_bytes(context_capacity))/1048576.);
++    const char *requested_context=getenv("QWEN_CONTEXT");
++    if(requested_context && strcmp(requested_context,"16384"))
++        fprintf(stderr,"Ignoring QWEN_CONTEXT override (fixed capacity)\n");
++    fprintf(stderr,"Context: %d tokens\n",context_capacity);
+     const char *setting = getenv("QWEN_WG");
+ 
+     if (setting) {
+--- a/src/gpu/slots.h
++++ b/src/gpu/slots.h
+@@ -2,7 +2,9 @@
+ #define MAX_BATCH 1024
+ #define MOE_BINS 6
+ #define GROUP_STRIDE (6*MOE_BINS)
+-#define SLOT 58368
++#define ATT_CAPACITY 16384
++// Four FP32 attention scores per position plus one vec4 denominator after SO.
++#define SLOT 90624
+ #define POS_WORD 400000
+ #define BASE 400016
+ #define SX 0
+--- a/src/moe/expert_cache.h
++++ b/src/moe/expert_cache.h
+@@ -11,29 +11,37 @@
+     unsigned slots;
+ } ExpertCacheLayout;
+ 
+-// Partition the existing staging allocations into disjoint descriptor ranges.
+-// Offsets must honor minStorageBufferOffsetAlignment; every layer may have
+-// a different number of bytes per expert (IQ2_S/IQ3_XXS/IQ4_XS).
++// Each layer gets the same slot count. Reuse full-layer prefill staging
++// and spend at most the unused budget on extra slots, respecting both the
++// alignment of the views and the device's per-buffer size limit.
+ static unsigned expert_cache_layout(ExpertCacheLayout *out, int first,
+         const uint64_t sizes[EXPERT_LAYERS][EXPERT_MATRICES],
+-        const uint64_t staging[EXPERT_MATRICES], uint64_t alignment) {
++        uint64_t staging[EXPERT_MATRICES], uint64_t alignment,
++        uint64_t spare, uint64_t max_buffer) {
+     memset(out,0,sizeof *out);
+     if(first<0 || first>=EXPERT_LAYERS || !alignment) return 0;
+-    for(unsigned slots=EXPERT_COUNT/(EXPERT_LAYERS-first);slots>=EXPERT_TOP;slots--){
++    for(unsigned slots=EXPERT_COUNT;slots>=EXPERT_TOP;slots--){
+         uint64_t ends[EXPERT_MATRICES]={0};
+         int fits=1;
+         for(int l=first;l<EXPERT_LAYERS && fits;l++)for(int k=0;k<EXPERT_MATRICES;k++){
+             uint64_t size=sizes[l][k]/EXPERT_COUNT;
+             uint64_t off=ends[k]+(alignment-ends[k]%alignment)%alignment;
+-            if(!size || sizes[l][k]%EXPERT_COUNT || off>staging[k] ||
+-                    size>(staging[k]-off)/slots){
++            if(!size || sizes[l][k]%EXPERT_COUNT || off>max_buffer ||
++                    size>(max_buffer-off)/slots){
+                 fits=0;
+                 break;
+             }
+             out->offset[l][k]=off;
+             ends[k]=off+size*slots;
+         }
+-        if(fits)return out->slots=slots;
++        if(!fits)continue;
++        uint64_t extra=0;
++        for(int k=0;k<EXPERT_MATRICES;k++)
++            if(ends[k]>staging[k])extra+=ends[k]-staging[k];
++        if(extra>spare)continue;
++        for(int k=0;k<EXPERT_MATRICES;k++)
++            if(ends[k]>staging[k])staging[k]=ends[k];
++        return out->slots=slots;
+     }
+     return 0;
+ }
+--- a/src/moe/moe.h
++++ b/src/moe/moe.h
+@@ -57,11 +57,12 @@
+     // The Vulkan heap and MemAvailable overlap. Leave host working space
+     // once, and allow for driver rounding and prefix snapshots on the GPU.
+     uint64_t available=ram_available();
+-    uint64_t reserve=(enabled("QWEN_TOOLS")?1408:1024)*mib;
++    uint64_t reserve=1408*mib;
+     // Snapshot bytes are known before planning a session. Reserve them
+     // explicitly instead of a blanket 448 MiB for every tool-enabled run.
+-    // Keep 128 MiB for tools/driver overhead, 32 MiB for plain inference.
+-    unsigned long headroom=enabled("QWEN_TOOLS")?128:32;
++    // Tools live in the parent. Reserve host space above and only driver
++    // overhead here, in addition to the recurrent snapshot.
++    unsigned long headroom=32;
+     const char *headroom_env=getenv("QWEN_GPU_HEADROOM_MIB");
+     if(headroom_env){
+         char *end;
+@@ -94,6 +95,16 @@
+     if(resident<0)fail("insufficient available memory for dense weights and expert staging");
+     if(cap && resident!=requested)fail("QWEN_RESIDENT_LAYERS exceeds memory budget");
+     uint64_t scratch=max_size[0]+max_size[1]+max_size[2];
++    // One more complete layer may not fit. Retain more of the active
++    // experts instead, without exceeding the original allocation limit.
++    uint64_t streamed=full+scratch-used;
++    if(resident<40 && (!getenv("QWEN_DECODE_CACHE") || enabled("QWEN_DECODE_CACHE"))){
++        uint64_t spare=enabled("QWEN_FIXED_STAGING")?0:limit-used;
++        expert_cache_layout(&decode_layout,resident,sizes,max_size,storage_alignment,spare,chunk_limit);
++        used-=scratch;
++        scratch=max_size[0]+max_size[1]+max_size[2];
++        used+=scratch;
++    }
+     fprintf(stderr,"Vulkan limit %.1f MiB, fixed %.1f MiB, staging %.1f MiB, RAM reserve %.0f MiB\n",
+             limit/1048576.,fixed/1048576.,scratch/1048576.,reserve/1048576.);
+     fprintf(stderr,"Vulkan headroom %.1f MiB (snapshots %.1f MiB)\n",margin/1048576.,snapshot_budget/1048576.);
+@@ -106,7 +117,6 @@
+         const char *reuse=getenv("QWEN_EXPERT_MMAP");
+         if(reuse && strcmp(reuse,"0") && strcmp(reuse,"1"))
+             fail("QWEN_EXPERT_MMAP: 0 or 1");
+-        uint64_t streamed=full+scratch-used;
+         uint64_t room=used+snapshot_budget+512*mib;
+         // These file pages are reclaimable. If only part of the tail fits,
+         // fault selected experts on demand instead of reading the whole tail.
+@@ -122,23 +132,21 @@
+             staging[k]=make_buffer(max_size[k],0);
+             bind_weights(staging+k);
+         }
+-        if(!getenv("QWEN_DECODE_CACHE") || enabled("QWEN_DECODE_CACHE")){
+-            if(expert_cache_layout(&decode_layout,resident,sizes,max_size,storage_alignment)){
+-                for(int l=resident;l<40;l++){
+-                    for(int k=0;k<3;k++){
+-                        Buffer *b=decode_experts[l]+k;
+-                        b->handle=staging[k].handle;
+-                        b->offset=decode_layout.offset[l][k];
+-                        b->range=sizes[l][k]/EXPERT_COUNT*decode_layout.slots;
+-                        b->ptr=(Byte*)staging[k].ptr+b->offset;
+-                        b->format=stream_tensor[l][k]->type;
+-                        bind_weights(b);
+-                    }
+-                    if(iq_dp)bind_up(decode_experts[l],decode_experts[l]+1);
++        if(decode_layout.slots){
++            for(int l=resident;l<40;l++){
++                for(int k=0;k<3;k++){
++                    Buffer *b=decode_experts[l]+k;
++                    b->handle=staging[k].handle;
++                    b->offset=decode_layout.offset[l][k];
++                    b->range=sizes[l][k]/EXPERT_COUNT*decode_layout.slots;
++                    b->ptr=(Byte*)staging[k].ptr+b->offset;
++                    b->format=stream_tensor[l][k]->type;
++                    bind_weights(b);
+                 }
+-                fprintf(stderr,"Expert decode cache: %u experts/layer, %d layers, no extra staging memory\n",
+-                    decode_layout.slots,40-resident);
++                if(iq_dp)bind_up(decode_experts[l],decode_experts[l]+1);
+             }
++            fprintf(stderr,"Expert decode cache: %u experts/layer, %d layers\n",
++                decode_layout.slots,40-resident);
+         }
+     }
+ }

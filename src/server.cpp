@@ -1,3 +1,4 @@
+#include "attached_tools.hpp"
 #include "concentrate.hpp"
 
 #include <algorithm>
@@ -119,7 +120,9 @@ bool Concentrate::InitServer() {
         }
         const auto action = req.matches[1].str();
         const auto data = Json::parse(req.body);
-        if (action == "chat") m_Assistant->Stream(data, res);
+        if (action == "tools") Reply(res, {{"tools",AttachedTools::List()}});
+        else if (action == "call") Reply(res, {{"result",AttachedTools::Call(data)}});
+        else if (action == "chat") m_Assistant->Stream(data, res);
         else Reply(res, m_Assistant->Request(action, data));
     }));
 

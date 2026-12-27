@@ -2,16 +2,16 @@
 
 #include <atomic>
 #include <functional>
+#include <stdexcept>
 #include <nlohmann/json.hpp>
+
+struct ModelFailure : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
 
 struct ModelOptions {
     std::string path;
     int context = 16384;
-    int threads = 4;
-    int gpuLayers = 0;
-    double temperature = .7;
-    double topP = .95;
-    int topK = 40;
     bool operator==(const ModelOptions &) const = default;
 };
 

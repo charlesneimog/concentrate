@@ -1,4 +1,5 @@
 #include "assistant.hpp"
+#include "attached_tools.hpp"
 #include "sqlite.hpp"
 #include "web.hpp"
 
@@ -406,14 +407,22 @@ void Scheduler() {
 }
 
 int main(int argc, char **argv) try {
+    Registry attached;
+    AttachedTools::Local(attached, true, false);
+    Check(attached.Find("current_time") && !attached.Find("cat"), "native module discovery and scope");
+    Check(attached.Execute("current_time",Json::object()).contains("value"), "native tool execution");
+    Registry research;
+    AttachedTools::Research(research, true);
+    Check(research.Find("web_search") && research.Find("math_search") && !research.Find("current_time"),
+          "research scope");
+    Check(research.Execute("web_search",{{"query","test"}}).contains("error"), "research needs approval");
     Storage();
     Research();
     MissedSchedules();
     Scheduler();
     if (argc > 1) {
         std::atomic<bool> cancelled = false;
-        ModelOptions options{argv[1], 4096, 6};
-        if (argc > 2) options.gpuLayers = std::stoi(argv[2]);
+        ModelOptions options{argv[1]};
         auto model = EmbeddedModel::Load(options, cancelled);
         Json messages = Json::array({{{"role", "user"}, {"content", "Say only hello."}}});
         std::string stream;

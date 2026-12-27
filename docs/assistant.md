@@ -9,12 +9,12 @@ for agents, schedules, evaluations, focus rules, model settings and permissions.
 or reply in progress. On narrow screens the conversation appears below the focus
 header. **Expand** returns to full chat.
 
-1. Pick a trusted GGUF with a chat template from the chat toolbar. Concentrate
+1. Pick a trusted Qwen3.5 or Qwen3.6 35B-A3B GGUF from the chat toolbar. Concentrate
    lists files in `~/Models` and its subfolders. Under **Manage → Model Settings**,
    choose a **Default model** and click **Save default** to use it for new chats
    and scheduled analyses. **Custom path** accepts an absolute path elsewhere.
    Reopening a chat restores the model used for its last message. Models load
-   on demand. Tool agents require a template with tool calling support.
+   on demand. Use **Unload model** to release the worker and its memory.
 2. Enter goals under **AI Permissions**. Use **Agents** to edit individual
    Markdown prompts and enable only the tool groups you need. An agent with no
    groups can chat without tool calling. The included agents cover general help,
@@ -33,27 +33,15 @@ header. **Expand** returns to full chat.
 
 ## Inference and scheduling
 
-CMake pins llama.cpp, its common chat parser, the Vulkan shader headers and
-markdown-it. The build uses llama.cpp's matching nlohmann JSON and cpp-httplib
-to share types across the service. It needs libxml2 and OpenSSL 3. Build
-dependencies are downloaded at configure time unless cached. Model weights
-are supplied separately. The CPU build works without Vulkan. For GPU support,
-install Vulkan development files and glslc, then run
-
-```sh
-cmake -S . -B build/vulkan -G Ninja -DCMAKE_BUILD_TYPE=Release -DGGML_VULKAN=ON
-cmake --build build/vulkan --parallel 3
-build/vulkan/concentrate
-```
-
-Set GPU layers to −1 for full offload or a smaller positive count for partial
-offload. Zero uses CPU layers. Context, sampling, thread count and idle unload
-are configurable. The default unload delay is five minutes. Zero unloads after
-each request. Automatic reviews always unload the model immediately after finishing.
+Concentrate manages chats, tool authorization, scheduling and model power.
+It starts a private `concentrate-qwen` process linked with `libqwen_fast.a`.
+The model uses greedy decoding with a fixed 16,384-token window. The default
+idle timeout is five minutes. Zero unloads after each request. Automatic
+reviews release the model when finished. See [modules.md](modules.md) for
+build options and the plugin interface.
 
 The dashboard uses the existing loopback server, with JSON POST requests under
-`/api/v1/ai/` and a newline-delimited response to `chat`. The native
-`Assistant` owns one interruptible worker and one llama.cpp context.
+`/api/v1/ai/` and a newline-delimited response to `chat`.
 `AgentRuntime` creates a session and validates registry arguments per turn.
 Local tools call SQLite, Anytype and the monitoring service directly. Interactive
 turns precede queued evaluations. An active inference completes or is cancelled
@@ -147,10 +135,12 @@ Credentials use libsecret. Never paste secrets into chat or public lookups.
 Common credential formats are filtered, but arbitrary unlabeled data can be
 indistinguishable from ordinary text.
 
-Research is a separate tool group. Only the explicit public query, article title
-or URL can initiate a lookup. The model cannot forward conversation history,
-activity, tasks or follow-up queries. DuckDuckGo works without a key. Brave
-and Google Scholar via SerpApi use the provider credentials in Model Settings.
+Research uses an isolated tool group. Manual lookup sends the specified query,
+article title or URL. Automatic research and `/web` can send model-generated
+queries based on the current message and read returned links. Keep private
+details out of public requests. SearXNG is the default for new profiles.
+Existing provider preferences are preserved. Brave and Google Scholar via
+SerpApi use the provider credentials in Model Settings.
 Scheduled checks use local context and never initiate internet research.
 Existing dashboard fonts and hydration weather requests remain independent.
 
@@ -159,6 +149,6 @@ Existing dashboard fonts and hydration weather requests remain independent.
 Run `ctest --test-dir build --output-on-failure` and
 `node --test browser-extension/tests/*.cjs`. The tests use isolated databases,
 a simulated Anytype API, simulated compositor sockets and controlled inference.
-For real streaming and schema-constrained inference, run
+For real streaming and validation of generated JSON, run
 `build/assistant-tests /absolute/path/to/model.gguf`. GPU performance and
 desktop integrations require the corresponding hardware and user session.

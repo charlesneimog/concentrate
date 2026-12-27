@@ -8,6 +8,18 @@ const date = (at) => at ? new Date(at * 1000).toLocaleString() : "—";
 const escape = (value) => escapeHtml(String(value ?? ""));
 const pretty = (value) => escape(JSON.stringify(value, null, 2));
 
+const visibilityTitles = new Map([
+    ["visibility_07", "Morning visibility plan"],
+    ["visibility_12", "Midday visibility check-in"],
+    ["visibility_17", "Late afternoon visibility review"],
+    ["visibility_22", "End-of-day visibility recap"],
+]);
+
+function scheduleTitle(name, schedule) {
+    if (schedule && !("visibility" in schedule)) return name;
+    return visibilityTitles.get(name) ?? name;
+}
+
 function button(parent, title, action) {
     const node = document.createElement("button");
     node.type = "button";
@@ -182,6 +194,16 @@ export class AssistantView {
         });
         element("agent").onchange = () => this.updateResearch();
         element("new").onclick = () => run(() => this.conversation(null));
+        element("power").onclick = () => run(async () => {
+            element("power").disabled = true;
+            try {
+                if (this.modelLoaded) await request("unload");
+                else if (this.selectedModel) await request("load", { model: this.selectedModel });
+                else return this.open("Model Settings");
+            } finally {
+                await this.refreshStatus();
+            }
+        });
         element("pause").onclick = () => run(async () => {
             await request("permissions", { paused: !this.status.paused });
             await this.refreshStatus();
@@ -228,11 +250,16 @@ export class AssistantView {
         const nextTime = next && new Date(next.next * 1000).toLocaleString(undefined, {
             weekday: "short", hour: "numeric", minute: "2-digit",
         });
-        const nextLabel = next?.name === "focus_check" ? "focus check" : next?.name;
+        const nextLabel = next?.name === "focus_check" ? "focus check" : scheduleTitle(next?.name, next);
         element("status").textContent = [status.status, status.loaded ? "Model loaded" : "",
             status.paused ? "Automation paused" : !this.selectedModel ? "No model selected" :
                 !this.config.model.path ? "No default for automation" :
                 next ? `Next ${nextLabel} ${nextTime}` : ""].filter(Boolean).join(" · ");
+        this.modelLoaded = status.loaded;
+        const power = element("power");
+        power.textContent = status.unloading ? "Unloading…" : status.active === "load" ?
+            "Loading…" : status.loaded ? "Unload model" : "Load model";
+        power.disabled = status.unloading || status.queued > 0 || !!status.active;
         element("pause").textContent = status.paused ? "Resume automation" : "Pause automation";
         for (const node of this.panel.querySelectorAll("[data-schedule]")) {
             const item = status.schedules[node.dataset.schedule];
@@ -263,7 +290,6 @@ export class AssistantView {
         element("agent").innerHTML = options(names, this.agent || element("agent").value || "general");
         this.agent = null;
         if (section === "AI Chat") this.chatModelPicker();
-        if (!element("context").value) element("context").value = model.context;
         this.updateResearch();
         if (section === "AI Chat" && (!this.thread.childElementCount || (!this.id && !this.busy))) await this.messages();
         if (section === "Chat History") await this.history(offset);
@@ -402,7 +428,7 @@ export class AssistantView {
         if (!agent) throw new Error("Enable an agent first.");
         const model = this.selectedModel;
         if (!model) return this.open("Model Settings");
-        const body = { prompt, agent, model, regenerate: !!retry, context: Number(element("context").value), system: element("system").value };
+        const body = { prompt, agent, model, regenerate: !!retry, system: element("system").value };
         if (!element("public").hidden) {
             body.lookup = element("lookup").value.trim();
             body.source = element("source").value;
@@ -537,15 +563,13 @@ export class AssistantView {
             input("Absolute GGUF path", "path", model.path) +
             "<p>New chats and scheduled analyses use this model. You can switch models in the chat toolbar.</p>" +
             '<div class="ai-fields">' + Object.entries({
-                context: "Context tokens", threads: "CPU threads", gpu_layers: "GPU layers (−1 for all)",
-                temperature: "Temperature", top_k: "Top K", top_p: "Top P", unload_minutes: "Unload after minutes (0 immediately)",
+                unload_minutes: "Unload after minutes (0 immediately)",
             }).map(([key, label]) => input(label, key, model[key], "number")).join("") + "</div>" +
-            select("Public search provider", "provider", ["duckduckgo", "brave", "google"], model.provider) +
-            "<p>Google Scholar uses SerpApi. Vulkan requires a Vulkan-enabled build. Save changes before loading.</p>";
+            select("Public search provider", "provider", ["searxng", "duckduckgo", "brave", "google"], model.provider) +
+            "<p>Qwen Fast · 16,384 tokens · greedy decoding. Save the model path before loading.</p>";
         const actions = form(this.panel, "Local model", fields, "Save default", async (data) => {
             await request("model", data);
             if (!this.id) this.chatModel = null;
-            element("context").value = data.context;
             await this.open(this.section);
         });
         const picker = element("default-model");
@@ -607,7 +631,7 @@ export class AssistantView {
     }
 
     agents(agents) {
-        const scopes = ["activity", "history", "tasks", "calendar", "actions", "research"];
+        const scopes = ["activity", "history", "tasks", "calendar", "actions", "plugins", "files", "research"];
         const edit = (agent) => {
             this.panel.replaceChildren();
             const fields = input("Agent name", "name", agent.name) + input("Markdown instructions", "prompt", agent.prompt, "textarea") +
@@ -663,7 +687,7 @@ export class AssistantView {
         button(this.panel, "New schedule", () => edit({ ...schedules.focus_check, name: "", objective: "" }));
         for (const item of Object.values(schedules)) {
             if ("visibility" in item && !item.enabled) continue;
-            const actions = card(this.panel, `<h3>${escape(item.name)} · ${item.enabled ? "Enabled" : "Disabled"}</h3>
+            const actions = card(this.panel, `<h3>${escape(scheduleTitle(item.name, item))} · ${item.enabled ? "Enabled" : "Disabled"}</h3>
                 <p>${escape(item.objective)}</p>
                 <span>${escape(item.agent)} · ${item.kind === "interval" ? "Every " + item.minutes + " min" : escape(item.kind + " " + item.at)}
                 · ${["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"].filter((_, i) => item.weekdays.includes(i)).join(" ")} · ${item.start}–${item.end}h</span>
@@ -691,7 +715,7 @@ export class AssistantView {
                 const state = row.executed[index]?.type || "local plan";
                 return `<li>${escape(title)} <small>· ${escape(state)}</small></li>`;
             }).join("");
-            const actions = card(this.panel, `<h3>${escape(row.schedule)} · ${escape(row.status)}</h3>
+            const actions = card(this.panel, `<h3>${escape(scheduleTitle(row.schedule, this.status.schedules[row.schedule]))} · ${escape(row.status)}</h3>
                 <small>${date(row.from)} – ${date(row.to)}</small><p>${escape(row.summary)}</p>
                 ${tasks ? `<ol class="list-decimal pl-5">${tasks}</ol>` : ""}
                 <strong>${escape(row.current_priority)}</strong>

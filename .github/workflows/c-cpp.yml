@@ -30,6 +30,17 @@ jobs:
             pkg-config \
             libzstd-dev \
             libxml2-dev \
+            libcurl4-openssl-dev \
+            libjson-c-dev \
+            libvulkan-dev \
+            glslang-tools \
+            patch \
+            libpcre2-dev \
+            zlib1g-dev \
+            libutf8proc-dev \
+            nlohmann-json3-dev \
+            libspdlog-dev \
+            jq \
             libical-dev \
             libssl-dev \
             libsqlite3-dev \
@@ -46,17 +57,6 @@ jobs:
           chmod +x tailwindcss-linux-x64
           sudo mv tailwindcss-linux-x64 /usr/local/bin/tailwindcss
           tailwindcss --version
-
-      # Cache CPM build deps (downloaded sources + build trees)
-      - name: Cache CMake dependencies
-        uses: actions/cache@v4
-        with:
-          path: |
-            build/_deps
-          key: build-deps-${{ runner.os }}-${{ runner.arch }}-${{ env.BUILD_TYPE }}-${{ hashFiles('CMakeLists.txt', '**/*.cmake') }}
-          restore-keys: |
-            build-deps-${{ runner.os }}-${{ runner.arch }}-${{ env.BUILD_TYPE }}-
-            build-deps-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Configure
         shell: bash

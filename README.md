@@ -35,7 +35,9 @@ Concentrate is a Linux background service that estimates behavioral states from 
 - pkg-config
 - SQLite3 with optional FTS5
 - libxml2, libical (3 or 4) and OpenSSL 3 development packages
-- Optional Vulkan headers, loader, glslc and a compatible driver
+- nlohmann-json, spdlog, libcurl, json-c, libutf8proc and OpenMP
+- Vulkan headers and loader, glslangValidator, PCRE2 (8-bit), zlib and GNU patch for the optional Qwen worker
+- Optional curl and jq for the command-line service helper
 - libsecret-1
 - dbus-1
 - wayland-client, wayland-protocols and wayland-scanner
@@ -44,10 +46,18 @@ Concentrate is a Linux background service that estimates behavioral states from 
 ## Build
 
 ```sh
+git submodule update --init --recursive
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build --parallel 3
 cmake --install build
 ```
+
+The default build uses the [qwen-intel-arc submodule](https://github.com/charlesneimog/qwen-intel-arc)
+in `src/qwen-fast`. The [C library adapter](src/worker/engine/) embeds its
+Vulkan shaders in the local worker.
+The [tool host](src/tools/) and [plugins](src/tools/plugins/) run independently.
+Use `-DCONCENTRATE_QWEN_FAST=OFF` to build without the model or Vulkan.
+The [module guide](docs/modules.md) covers native plugins, MCP and model control.
 
 ## Run
 
@@ -66,8 +76,9 @@ The server listens by default on http://localhost:7079. Use `--port` to change i
 ## Local assistant
 
 Open [Concentrate](http://localhost:7079/) to start in **AI Chat**.
-Pick a GGUF from `~/Models` in the chat toolbar. Under **Manage → Model Settings**,
+Pick a supported Qwen3.5 or Qwen3.6 35B-A3B GGUF from `~/Models` in the chat toolbar. Under **Manage → Model Settings**,
 choose a default for new chats and scheduled analyses, or enter a custom path.
+**Load model** and **Unload model** control the optional inference worker.
 **Chat History** reopens conversations. **Manage** opens agents, schedules,
 evaluations, rules, model settings and permissions. Choose **Tasks View** for
 Focus Session alongside the same conversation.
@@ -75,7 +86,7 @@ Concentrate runs the model itself. No second server or model download is require
 if you already have a compatible GGUF.
 
 The default **Suggest** mode requires approval for new restrictions. Automatic closing
-starts disabled. See the [assistant guide](docs/assistant.md) for setup, Vulkan,
+starts disabled. See the [assistant guide](docs/assistant.md) for setup,
 migration, data handling and enforcement limits.
 
 ## Behavior dashboard

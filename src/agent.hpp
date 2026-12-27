@@ -10,6 +10,7 @@ struct Session {
     std::string system;
     std::vector<std::string> warnings;
     int context;
+    bool webTurn = false;
 };
 
 class AgentRuntime {

@@ -189,6 +189,7 @@
                             <summary>Manage<span aria-hidden="true" class="material-symbols-outlined">expand_more</span></summary>
                             <nav id="ai-nav" aria-label="Assistant"></nav>
                         </details>
+                        <button id="ai-power" disabled>Load model</button>
                         <button id="ai-pause">Pause automation</button>
                         <button id="ai-new" class="primary"><span class="material-symbols-outlined" aria-hidden="true">add</span>New chat</button>
                     </div>
@@ -200,6 +201,8 @@
                         <div id="ai-public" hidden>
                             <label>Research source <select id="ai-source">
                                 <option value="web_search">Search provider</option>
+                                <option value="math_search">Math references</option>
+                                <option value="github">GitHub repositories</option>
                                 <option value="web_fetch">Read URL</option>
                                 <option value="wikipedia_search">Wikipedia</option>
                                 <option value="wikipedia_read">Wikipedia article</option>
@@ -215,7 +218,7 @@
                             <details id="ai-options">
                                 <summary aria-label="Chat options" title="Chat options"><span aria-hidden="true" class="material-symbols-outlined">tune</span></summary>
                                 <div>
-                                    <label>Context tokens <input type="number" id="ai-context" min="2048" max="131072"></label>
+                                    <small class="ai-muted">Fixed context · 16,384 tokens</small>
                                     <label>Additional system prompt <textarea id="ai-system" maxlength="4096"></textarea></label>
                                     <small class="ai-muted">Shift + Enter adds a new line.</small>
                                 </div>
