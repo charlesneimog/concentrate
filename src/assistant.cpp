@@ -222,7 +222,26 @@ Assistant::Assistant(SQLite &db, Anytype &anytype, std::function<void()> wake, L
     if (m_Config.is_null()) {
         m_Config = Defaults();
     }
-    m_Config["model"]["context"]=16384;
+    m_Config["model"]["context"] = 16384;
+    // Prefer the installed IQ2_XXS once. Later selections (including clearing
+    // the default) remain explicit preferences. Saved chats keep their paths.
+    if (!m_Config.contains("arc_defaults")) {
+        if (const char *home = std::getenv("HOME"); home && *home) {
+            const auto preferred = std::filesystem::path(home) / "Models" /
+                                   "Qwen3.5-35B-A3B-UD-IQ2_XXS.gguf";
+            std::error_code error;
+            const auto current = m_Config["model"].value("path", "");
+            if ((current.empty() || !std::filesystem::is_regular_file(current, error)) &&
+                preferred.is_absolute() && std::filesystem::is_regular_file(preferred, error))
+                m_Config["model"]["path"] = preferred.string();
+        }
+        auto &general = m_Config["agents"]["general"]["tools"];
+        if (general == Json::array({"activity", "history", "tasks", "actions", "calendar"}) ||
+            general == Json::array({"activity", "history", "tasks", "actions"}))
+            general.push_back("plugins");
+        m_Config["arc_defaults"] = 1;
+        m_Db.SaveAssistantValue("config", m_Config);
+    }
     for (auto key : {"threads","gpu_layers","temperature","top_p","top_k"})
         m_Config["model"].erase(key);
     // Upgrade built-ins once. Later removal of the calendar scope is persistent.
@@ -607,6 +626,7 @@ void Assistant::Stream(const Json &body, httplib::Response &response) {
     const auto id = body.at("id").get<std::int64_t>();
     auto prompt = Text(body, "prompt", 24000);
     Require(id > 0 && !prompt.empty(), "Enter a message.");
+    Require(!body.contains("tools") || body.at("tools").is_boolean(), "Tools must be on or off.");
     Require(!Secrets::Sensitive(prompt) && !Secrets::Sensitive(body.value("system", "")),
             "Keep credentials out of chat. Use the keyring fields instead.");
     auto key = "chat/" + std::to_string(id);
@@ -830,6 +850,9 @@ void Assistant::ChatTurn(const Job &job, const Json &config) {
     const auto &body = job.body;
     auto agent = config.at("agents").at(body.at("agent").get<std::string>());
     Require(agent["enabled"] == true, "Agent disabled.");
+    const bool toolsEnabled = body.value("tools", true);
+    if (!toolsEnabled)
+        agent["tools"] = Json::array();
     agent["system"] = body.value("system", "");
     auto configForTurn = config;
     if (body.contains("model")) {
@@ -845,14 +868,15 @@ void Assistant::ChatTurn(const Job &job, const Json &config) {
     const auto has = [&](const char *scope) {
         return std::ranges::find(agent["tools"], scope) != agent["tools"].end();
     };
-    const bool command = prompt == "/web" || prompt.starts_with("/web ");
+    const bool command = toolsEnabled && (prompt == "/web" || prompt.starts_with("/web "));
     const bool manual = has("research") && !body.value("lookup", "").empty() && !command;
     const auto &agents = config.at("agents");
-    const bool available = !job.scheduled && agents.contains("research") &&
+    const bool available = toolsEnabled && !job.scheduled && agents.contains("research") &&
                            agents.at("research").value("enabled", false) &&
                            agents.at("research").at("tools") == Json::array({"research"});
     const bool online = !manual && (command || has("research"));
-    const bool automatic = available && !manual && !online && body.value("web", true);
+    const bool automatic = available && !agent["tools"].empty() && !manual && !online &&
+                           body.value("web", true);
     const auto question = command ? prompt.substr(std::min<size_t>(5, prompt.size())) : prompt;
     const std::string instructions =
         "Use math_search for formulas and web_search for other public facts. Never include personal data, "
@@ -874,6 +898,7 @@ void Assistant::ChatTurn(const Job &job, const Json &config) {
     Json meta = {
         {"model",   options.path   },
         {"context", options.context},
+        {"tools_enabled", toolsEnabled},
         {"agent",   agent          },
         {"started", Now()          }
     };
@@ -915,7 +940,7 @@ void Assistant::ChatTurn(const Job &job, const Json &config) {
                 initial = {
                     {"name",      tool},
                     {"arguments",
-                     {{tool == "web_fetch"        ? "url"
+                     {{tool == "web_fetch" || tool == "fetch" ? "url"
                        : tool == "wikipedia_read" ? "title"
                                                   : "query",
                        query}}        }

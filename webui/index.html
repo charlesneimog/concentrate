@@ -149,6 +149,23 @@
             <a href="#pomodoro" data-view="pomodoro" class="nav-link rounded px-2 py-1">Pomodoro</a>
             <a href="#behavior" data-view="behavior" class="nav-link rounded px-2 py-1">Behavior</a>
         </nav>
+        <button id="ai-shade" aria-label="Close sidebar"></button>
+        <aside id="ai-rail" aria-label="Chat navigation">
+            <div class="arc-brand"><span data-arc="spark"></span>Concentrate</div>
+            <button id="ai-new" data-arc="plus">New chat</button>
+            <label class="arc-search" data-arc="search"><input id="ai-search" type="search" placeholder="Search chats" aria-label="Search chats" maxlength="200"></label>
+            <div class="arc-caption">Chat history<button id="ai-history" title="Manage chat history" aria-label="Manage chat history" data-arc="more"></button></div>
+            <nav id="ai-recent" aria-label="Recent conversations"></nav>
+            <div class="arc-caption">Workspace</div>
+            <nav id="ai-workspace" aria-label="Workspace">
+                <a href="#agenda" class="nav-link" data-view="agenda" data-arc="calendar">Agenda</a>
+                <a href="#tasks" class="nav-link" data-view="tasks" data-arc="tasks">Tasks</a>
+                <a href="#history" class="nav-link" data-view="history" data-arc="clock">Activity history</a>
+                <a href="#pomodoro" class="nav-link" data-view="pomodoro" data-arc="timer">Pomodoro</a>
+                <a href="#behavior" class="nav-link" data-view="behavior" data-arc="chart">Behavior</a>
+            </nav>
+            <button id="ai-settings" data-arc="sliders">Model settings</button>
+        </aside>
         <main class="flex-1 flex flex-col min-w-0 overflow-y-auto bg-white dark:bg-gray-900 relative">
             <section id="view-agenda" class="hidden h-full min-w-0">
                 <header class="agenda-row">
@@ -177,25 +194,28 @@
             <div id="ai-full" class="contents"></div>
             <section id="view-assistant" class="min-w-0 h-full">
                 <header id="ai-header">
-                    <div>
-                        <h2 id="ai-title" class="text-2xl font-bold tracking-tight">AI Chat</h2>
-                        <div id="ai-status" class="text-sm text-gray-500 dark:text-gray-400 mt-1" role="status"></div>
-                    </div>
-                    <div class="ai-row">
-                        <button id="ai-expand" hidden>Expand</button>
-                        <button id="ai-back" hidden>Back to chat</button>
-                        <button id="ai-history"><span aria-hidden="true" class="material-symbols-outlined">history</span>Chat History</button>
-                        <details id="ai-manage">
-                            <summary>Manage<span aria-hidden="true" class="material-symbols-outlined">expand_more</span></summary>
-                            <nav id="ai-nav" aria-label="Assistant"></nav>
-                        </details>
-                        <button id="ai-power" disabled>Load model</button>
-                        <button id="ai-pause">Pause automation</button>
-                        <button id="ai-new" class="primary"><span class="material-symbols-outlined" aria-hidden="true">add</span>New chat</button>
-                    </div>
+                    <button id="ai-toggle" data-arc="panel" aria-controls="ai-rail" aria-label="Toggle sidebar"></button>
+                    <button id="ai-expand" hidden>Expand</button>
+                    <button id="ai-back" data-arc="back" aria-label="Back to chat" hidden></button>
+                    <h2 id="ai-title">New chat</h2>
+                    <button id="ai-quick" data-arc="plus" aria-label="New chat" title="New chat"></button>
+                    <span id="ai-status" role="status"></span>
+                    <button id="ai-power" disabled>Load model</button>
+                    <button id="ai-theme" aria-label="Switch theme" title="Switch theme"></button>
+                    <details id="ai-manage">
+                        <summary data-arc="settings" aria-label="Manage assistant" title="Manage assistant"></summary>
+                        <nav id="ai-nav" aria-label="Assistant"><button id="ai-pause">Pause automation</button></nav>
+                    </details>
                 </header>
                 <p id="ai-error" class="text-red-600 dark:text-red-400" role="alert" hidden></p>
-                <div id="ai-chat">
+                <div id="ai-chat" class="arc-empty">
+                    <svg id="ai-wave" viewBox="0 0 1100 380" preserveAspectRatio="none" aria-hidden="true">
+                        <defs><linearGradient id="arc-fade">
+                            <stop stop-color="#957aff" stop-opacity=".56"/><stop offset=".39" stop-color="#94b0ff" stop-opacity="0"/>
+                            <stop offset=".61" stop-color="#9e8aff" stop-opacity="0"/><stop offset="1" stop-color="#629eff" stop-opacity=".58"/>
+                        </linearGradient></defs>
+                    </svg>
+                    <div id="ai-welcome"><span data-arc="spark"></span><h3>What can I help with?</h3></div>
                     <div id="ai-thread" aria-label="Conversation" tabindex="0"></div>
                     <form id="ai-compose">
                         <div id="ai-public" hidden>
@@ -203,29 +223,39 @@
                                 <option value="web_search">Search provider</option>
                                 <option value="math_search">Math references</option>
                                 <option value="github">GitHub repositories</option>
+                                <option value="fetch">Read public HTTPS page</option>
                                 <option value="web_fetch">Read URL</option>
-                                <option value="wikipedia_search">Wikipedia</option>
+                                <option value="wikipedia">Wikipedia</option>
                                 <option value="wikipedia_read">Wikipedia article</option>
                                 <option value="researchgate_search">ResearchGate</option>
                             </select></label>
                             <label>Public query, title or URL <input id="ai-lookup" maxlength="512" autocomplete="off"></label>
                             <p>Only this lookup goes online. Keep it free of personal data. Research starts without chat history.</p>
                         </div>
-                        <textarea rows="2" id="ai-input" aria-label="Message" placeholder="Ask about your day or plan your next step…" maxlength="24000"></textarea>
+                        <textarea rows="1" id="ai-input" aria-label="Message" placeholder="Ask Concentrate anything…" maxlength="24000"></textarea>
                         <div id="ai-toolbar">
-                            <label><span class="sr-only">Agent</span><select id="ai-agent"></select></label>
+                            <span data-arc="cpu" class="arc-cpu"></span>
                             <select id="ai-model" aria-label="Chat model"></select>
+                            <span id="ai-context" title="Context window">16,384 tokens</span>
+                            <button id="ai-tools" type="button" aria-pressed="true" data-arc="tools"><span>Tools on</span></button>
                             <details id="ai-options">
-                                <summary aria-label="Chat options" title="Chat options"><span aria-hidden="true" class="material-symbols-outlined">tune</span></summary>
+                                <summary aria-label="Chat options" title="Chat options" data-arc="sliders"></summary>
                                 <div>
+                                    <label>Agent<select id="ai-agent"></select></label>
+                                    <small id="ai-scopes" class="ai-muted"></small>
                                     <small class="ai-muted">Fixed context · 16,384 tokens</small>
                                     <label>Additional system prompt <textarea id="ai-system" maxlength="4096"></textarea></label>
                                     <small class="ai-muted">Shift + Enter adds a new line.</small>
                                 </div>
                             </details>
-                            <button id="ai-send" class="primary">Send</button>
+                            <button id="ai-send" class="primary" aria-label="Send message" data-arc="send"></button>
                         </div>
                     </form>
+                    <div id="ai-ideas">
+                        <button data-arc="calendar" data-prompt="Help me plan my day based on my tasks and calendar.">Plan my day</button>
+                        <button data-arc="code" data-prompt="Help me write code that ">Write code</button>
+                        <button data-arc="book" data-prompt="Explain this topic in simple terms: ">Explain a topic</button>
+                    </div>
                 </div>
                 <div id="ai-panel" hidden></div>
             </section>

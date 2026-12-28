@@ -55,7 +55,8 @@ cmake --install build
 The default build uses the [qwen-intel-arc submodule](https://github.com/charlesneimog/qwen-intel-arc)
 in `src/qwen-fast`. The [C library adapter](src/worker/engine/) embeds its
 Vulkan shaders in the local worker.
-The [tool host](src/tools/) and [plugins](src/tools/plugins/) run independently.
+The [tool host](src/tools/) builds [qwen-intel-arc tools](src/qwen-fast/src/tools/)
+and supports additional shared plugins. Initialize the submodule for both build modes.
 Use `-DCONCENTRATE_QWEN_FAST=OFF` to build without the model or Vulkan.
 The [module guide](docs/modules.md) covers native plugins, MCP and model control.
 
@@ -76,8 +77,10 @@ The server listens by default on http://localhost:7079. Use `--port` to change i
 ## Local assistant
 
 Open [Concentrate](http://localhost:7079/) to start in **AI Chat**.
-Pick a supported Qwen3.5 or Qwen3.6 35B-A3B GGUF from `~/Models` in the chat toolbar. Under **Manage → Model Settings**,
-choose a default for new chats and scheduled analyses, or enter a custom path.
+The default model is `~/Models/Qwen3.5-35B-A3B-UD-IQ2_XXS.gguf` when present.
+Use the chat picker to switch models or **Model settings** to save a preference.
+New chats start with **Tools on** and a 16,384-token context. Open the gear menu
+and choose **Tools** to see the catalog or **Agents** to change permissions.
 **Load model** and **Unload model** control the optional inference worker.
 **Chat History** reopens conversations. **Manage** opens agents, schedules,
 evaluations, rules, model settings and permissions. Choose **Tasks View** for

@@ -1,4 +1,5 @@
 @import "tailwindcss";
+@import "./arc.css";
 @source "./app.js";
 
 @theme {

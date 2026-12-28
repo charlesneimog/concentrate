@@ -89,7 +89,7 @@ void AttachedTools::Research(Registry &registry, bool searxng) {
     for (const auto &entry : List()) {
         const auto &name = entry.at("name");
         if ((searxng && name == "web_search") || name == "math_search" || name == "github" ||
-            name == "youtube")
+            name == "youtube" || name == "wikipedia" || name == "fetch")
             attach(registry, entry, true);
     }
 }

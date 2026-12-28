@@ -1,7 +1,9 @@
 import { assistantRequest as request } from "../api/client.js";
 import { escapeHtml } from "../utils/helpers.js";
 
-const sections = ["Agents", "Schedules", "AI Evaluations",
+import { icon, setupChat, closeDrawer } from "./arcChat.js";
+
+const sections = ["Tools", "Agents", "Schedules", "AI Evaluations",
     "Focus Rules", "Model Settings", "AI Permissions"];
 const element = (name) => document.getElementById("ai-" + name);
 const date = (at) => at ? new Date(at * 1000).toLocaleString() : "—";
@@ -161,6 +163,22 @@ function renderReply(node, text) {
 export class AssistantView {
     constructor(setView) {
         this.root = document.getElementById("view-assistant");
+        setupChat();
+        this.tools = true;
+        this.chatTitle = "New chat";
+        element("settings").onclick = () => run(() => this.open("Model Settings"));
+        element("tools").onclick = () => {
+            this.tools = !this.tools;
+            if (this.id) sessionStorage.setItem("concentrate.tools." + this.id, this.tools ? "on" : "off");
+            this.updateResearch();
+        };
+        element("search").oninput = () => {
+            clearTimeout(this.searchTimer);
+            this.searchTimer = setTimeout(() => run(() => this.recent()), 180);
+        };
+        element("search").onkeydown = event => {
+            if (event.key === "Enter") element("recent").querySelector("button")?.click();
+        };
         this.desktop = window.matchMedia("(min-width: 64rem)");
         this.desktop.onchange = () => this.setView(this.view);
         this.expand = () => setView("assistant");
@@ -193,7 +211,7 @@ export class AssistantView {
             await this.refreshStatus();
         });
         element("agent").onchange = () => this.updateResearch();
-        element("new").onclick = () => run(() => this.conversation(null));
+        element("quick").onclick = element("new").onclick = () => run(() => this.conversation(null));
         element("power").onclick = () => run(async () => {
             element("power").disabled = true;
             try {
@@ -227,6 +245,8 @@ export class AssistantView {
     // The dashboard and expanded assistant share the same composer and live stream.
     setView(view) {
         this.view = view;
+        closeDrawer();
+        document.body.classList.toggle("arc-chat", view === "assistant");
         const docked = view === "tasks" && !this.desktop.matches;
         const visible = view === "assistant" || docked;
         this.root.classList.toggle("hidden", !visible);
@@ -240,7 +260,10 @@ export class AssistantView {
         this.thread.scrollTop = scrollTop;
         const section = docked ? "AI Chat" : this.section;
         if (!this.config || this.section !== section) run(() => this.open(section));
-        else run(() => this.refreshStatus());
+        else {
+            if (view === "assistant") run(() => this.recent());
+            run(() => this.refreshStatus());
+        }
         this.timer = setInterval(() => this.refreshStatus().catch(() => {}), 3000);
     }
 
@@ -251,7 +274,9 @@ export class AssistantView {
             weekday: "short", hour: "numeric", minute: "2-digit",
         });
         const nextLabel = next?.name === "focus_check" ? "focus check" : scheduleTitle(next?.name, next);
-        element("status").textContent = [status.status, status.loaded ? "Model loaded" : "",
+        element("status").textContent = status.loaded && status.status === "Idle" ? "Model loaded" : status.status;
+        element("status").dataset.loaded = status.loaded;
+        element("status").title = [status.status, status.loaded ? "Model loaded" : "",
             status.paused ? "Automation paused" : !this.selectedModel ? "No model selected" :
                 !this.config.model.path ? "No default for automation" :
                 next ? `Next ${nextLabel} ${nextTime}` : ""].filter(Boolean).join(" · ");
@@ -267,12 +292,28 @@ export class AssistantView {
         }
     }
 
+    async recent() {
+        const query = element("search").value.trim();
+        const rows = await request("history", { query, offset: 0 });
+        if (element("search").value.trim() !== query) return;
+        const list = element("recent");
+        list.replaceChildren();
+        if (!rows.length) list.textContent = query ? "No matching chats" : "No chats yet";
+        for (const row of rows) {
+            const item = button(list, "", () => this.conversation(row));
+            item.innerHTML = icon("chat") + "<span>" + escape(row.title) + "</span>";
+            item.title = row.title;
+            if (row.id === this.id) item.setAttribute("aria-current", "page");
+        }
+    }
+
     async open(section, offset = 0) {
+        closeDrawer();
         this.section = section;
         element("manage").open = element("options").open = false;
-        element("title").textContent = section;
+        element("title").textContent = section === "AI Chat" ? this.chatTitle : section;
         element("back").hidden = section === "AI Chat";
-        element("history").hidden = section !== "AI Chat";
+        if (this.view === "assistant") run(() => this.recent());
         if (this.view === "tasks" && section !== "AI Chat") this.expand();
         this.tabs.forEach((tab) => tab.setAttribute("aria-current", tab.textContent === section ? "page" : "false"));
         element("chat").hidden = section !== "AI Chat";
@@ -295,6 +336,19 @@ export class AssistantView {
         if (section === "Chat History") await this.history(offset);
         if (section === "Model Settings") this.modelSettings(model);
         if (section === "AI Permissions") this.permissions(this.config.permissions);
+        if (section === "Tools") {
+            const { tools } = await request("tools");
+            if (this.section !== section) return;
+            const actions = card(this.panel, `<h3>Qwen Intel Arc · ${tools.length} tools</h3>
+                <p>New chats start with tools on. Agents control which tools the model can use.
+                File access requires the files permission. Public lookups run separately from chat history.</p>`);
+            button(actions, "Edit agent permissions", () => this.open("Agents"));
+            for (const tool of tools) {
+                const args = Object.keys(tool.inputSchema.properties || {}).join(", ");
+                card(this.panel, `<h3>${escape(tool.name)}</h3><p>${escape(tool.description)}</p>
+                    <small class="ai-muted">${args ? "Arguments · " + escape(args) : "No arguments"}</small>`);
+            }
+        }
         if (section === "Agents") this.agents(agents);
         if (section === "Schedules") this.schedules(this.status.schedules);
         if (section === "AI Evaluations") await this.evaluations(offset);
@@ -302,7 +356,12 @@ export class AssistantView {
     }
 
     updateResearch() {
-        element("public").hidden = !this.config.agents[element("agent").value]?.tools.includes("research");
+        const scopes = this.config.agents[element("agent").value]?.tools || [];
+        element("public").hidden = !this.tools || !scopes.includes("research");
+        element("tools").setAttribute("aria-pressed", String(this.tools));
+        element("tools").querySelector("span").textContent = this.tools ? "Tools on" : "Tools off";
+        element("scopes").textContent = this.tools ? "Agent permissions · " + (scopes.join(", ") || "None") : "Tools disabled for this chat.";
+        element("options").querySelector("summary").title = "Chat options · " + element("agent").value;
     }
 
     get selectedModel() {
@@ -315,7 +374,8 @@ export class AssistantView {
         picker.replaceChildren();
         if (!this.selectedModel) picker.add(new Option("Select a model", ""));
         for (const [path, name] of this.models) {
-            picker.add(new Option(name + (path === saved ? " (default)" : ""), path));
+            const label = name.replace(/^(Qwen3\.[56])-35B-A3B-UD-(IQ[\w]+)$/, "$1 · 35B · $2");
+            picker.add(new Option(label + (path === saved ? " (default)" : ""), path));
         }
         picker.add(new Option("Model settings…", "settings"));
         picker.value = this.selectedModel;
@@ -325,6 +385,9 @@ export class AssistantView {
     async conversation(row) {
         if (this.busy) throw new Error("Stop generation before switching conversations.");
         this.id = row?.id;
+        this.chatTitle = row?.title || "New chat";
+        this.tools = !this.id || sessionStorage.getItem("concentrate.tools." + this.id) !== "off";
+        element("search").value = "";
         this.chatModel = row?.model;
         this.agent = row?.agent.name || "general";
         element("system").value = row?.agent.system || "";
@@ -365,30 +428,10 @@ export class AssistantView {
 
     async messages(preserveScroll = false) {
         const limit = 30;
+        element("chat").classList.toggle("arc-empty", !this.id);
         if (!this.id) {
             this.thread.replaceChildren();
-            const welcome = document.createElement("div");
-            welcome.className = "ai-empty";
-            welcome.innerHTML = `<img src="/favicon.svg" alt="" width="48" height="48">
-                <h3>What should we work on?</h3>
-                <p class="ai-muted">${this.selectedModel ? "Plan your day, review your focus or pick up an earlier conversation." :
-                "Select a local GGUF model to start chatting."}</p>
-                <div class="ai-suggestions"></div>`;
-            this.thread.append(welcome);
-            const actions = welcome.lastElementChild;
-            if (!this.selectedModel) {
-                button(actions, "Open Model Settings", () => this.open("Model Settings")).className = "primary";
-                return;
-            }
-            for (const [icon, prompt] of [["today", "Plan my day"], ["insights", "Review this morning’s focus"],
-                ["forum", "What did we decide last week?"]]) {
-                const suggestion = button(actions, prompt, () => {
-                    element("input").value = prompt;
-                    element("input").focus();
-                });
-                suggestion.insertAdjacentHTML("afterbegin",
-                    `<span class="material-symbols-outlined" aria-hidden="true">${icon}</span>`);
-            }
+            element("input").style.height = "";
             return;
         }
         const page = await request("messages", { id: this.id });
@@ -428,14 +471,16 @@ export class AssistantView {
         if (!agent) throw new Error("Enable an agent first.");
         const model = this.selectedModel;
         if (!model) return this.open("Model Settings");
-        const body = { prompt, agent, model, regenerate: !!retry, system: element("system").value };
+        const body = { prompt, agent, model, tools: this.tools, regenerate: !!retry, system: element("system").value };
         if (!element("public").hidden) {
             body.lookup = element("lookup").value.trim();
             body.source = element("source").value;
             if (!body.lookup) throw new Error("Enter a public lookup first.");
         }
         this.busy = true;
-        element("send").textContent = "Stop";
+        element("send").innerHTML = icon("stop");
+        element("send").setAttribute("aria-label", "Stop generation");
+        element("quick").disabled = element("tools").disabled = element("agent").disabled = true;
         element("new").disabled = true;
         element("model").disabled = true;
         let frame = null;
@@ -443,6 +488,11 @@ export class AssistantView {
             if (!this.id) {
                 this.id = (await request("new", { title: [...prompt].slice(0, 48).join(""), agent, model })).id;
                 this.thread.replaceChildren();
+                element("chat").classList.remove("arc-empty");
+                this.chatTitle = [...prompt].slice(0, 48).join("");
+                element("title").textContent = this.chatTitle;
+                sessionStorage.setItem("concentrate.tools." + this.id, this.tools ? "on" : "off");
+                run(() => this.recent());
             }
             this.chatModel = model;
             this.thread.querySelector(".ai-regenerate")?.remove();
@@ -488,10 +538,14 @@ export class AssistantView {
         } finally {
             if (frame !== null) cancelAnimationFrame(frame);
             this.busy = false;
-            element("send").textContent = "Send";
+            element("send").innerHTML = icon("send");
+            element("send").setAttribute("aria-label", "Send message");
+            element("quick").disabled = element("tools").disabled = element("agent").disabled = false;
+            element("input").style.height = "";
             element("new").disabled = false;
             element("model").disabled = false;
             await this.messages(true);
+            if (this.view === "assistant") await this.recent();
             await this.refreshStatus();
         }
     }
@@ -519,6 +573,7 @@ export class AssistantView {
                 const title = prompt("Conversation title", row.title)?.trim();
                 if (title) {
                     await request("rename", { id: row.id, title });
+                    if (this.id === row.id) this.chatTitle = title;
                     await this.open(this.section, offset);
                 }
             });
@@ -549,6 +604,8 @@ export class AssistantView {
                 await request("delete", { id: row.id });
                 if (this.id === row.id) {
                     this.id = null;
+                    this.chatTitle = "New chat";
+                    this.tools = true;
                     this.chatModel = null;
                     this.thread.replaceChildren();
                 }

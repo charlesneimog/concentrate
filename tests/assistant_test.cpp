@@ -221,6 +221,11 @@ void Scheduler() {
                 while (wait && !cancelled)
                     std::this_thread::sleep_for(1ms);
                 if (schema.empty()) {
+                    if (messages.back()["content"] == "/web disabled") {
+                        Check(tools.empty(), "tools off includes automatic research");
+                        out("plain");
+                        return Json{{"role", "assistant"}, {"content", "plain"}};
+                    }
                     if (messages.back()["role"] == "user") {
                         Json function = {{"name", "concentrate_get_active_window"},
                                          {"arguments", Json::object()}};
@@ -362,6 +367,9 @@ void Scheduler() {
     } catch (const std::invalid_argument &) {
     }
     run();
+    Check(call("config")["model"]["context"] == 16384, "16K default");
+    const auto generalTools = call("config")["agents"]["general"]["tools"];
+    Check(std::ranges::find(generalTools, "plugins") != generalTools.end(), "plugins enabled by default");
     const auto id = call("new", {{"title", "New"}, {"agent", "activity"}})["id"];
     httplib::Response response;
     assistant.Stream({{"id", id}, {"agent", "activity"}, {"prompt", "Active app?"}}, response);
@@ -371,6 +379,14 @@ void Scheduler() {
     Check(order.at(before) == "chat" && loads == 1, "interactive priority and shared model");
     Check(db.Messages(id, 2, 0, true)[1]["tools"][0]["result"]["app"] == "mpv",
           "chat executed real tool");
+    {
+        httplib::Response plain;
+        assistant.Stream({{"id", id}, {"agent", "activity"}, {"tools", false},
+                          {"prompt", "/web disabled"}}, plain);
+        idle();
+        auto last = db.Messages(id, 2, 0, true).back();
+        Check(last["content"] == "plain" && last["tools"].empty(), "plain reply without tool calls");
+    }
     {
         httplib::Response switched;
         assistant.Stream({{"id", id}, {"agent", "activity"}, {"prompt", "Check again"},
@@ -413,7 +429,8 @@ int main(int argc, char **argv) try {
     Check(attached.Execute("current_time",Json::object()).contains("value"), "native tool execution");
     Registry research;
     AttachedTools::Research(research, true);
-    Check(research.Find("web_search") && research.Find("math_search") && !research.Find("current_time"),
+    Check(research.Find("web_search") && research.Find("math_search") &&
+              research.Find("wikipedia") && research.Find("fetch") && !research.Find("current_time"),
           "research scope");
     Check(research.Execute("web_search",{{"query","test"}}).contains("error"), "research needs approval");
     Storage();

@@ -3,11 +3,17 @@
 ## Start with one dashboard
 
 Run `concentrate` in your Wayland session and open [localhost:7079](http://localhost:7079/).
-**AI Chat** opens first. Use **Chat History** for saved conversations and **Manage**
-for agents, schedules, evaluations, focus rules, model settings and permissions.
+**AI Chat** opens first. Search saved chats in the sidebar or select the
+three dots beside **Chat history** for additional actions. The gear menu
+opens **Manage assistant**, including tools, agents and schedules.
 **Tasks View** shows Focus Session alongside the same conversation, including a draft
 or reply in progress. On narrow screens the conversation appears below the focus
 header. **Expand** returns to full chat.
+
+New chats start with **Tools on**. Click that button for a plain chat.
+The sliders beside it open agent selection and the system prompt. The
+default for new installations and missing model paths is
+`~/Models/Qwen3.5-35B-A3B-UD-IQ2_XXS.gguf` when available.
 
 1. Pick a trusted Qwen3.5 or Qwen3.6 35B-A3B GGUF from the chat toolbar. Concentrate
    lists files in `~/Models` and its subfolders. Under **Manage → Model Settings**,

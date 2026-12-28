@@ -37,22 +37,24 @@ cmake --build build-dashboard --parallel 4
 
 ## Source and performance
 
-Concentrate pins [qwen-intel-arc](https://github.com/charlesneimog/qwen-intel-arc/tree/8f12039dde2937cab2ade97feb41263a41b5beb8)
+Concentrate pins [qwen-intel-arc](https://github.com/charlesneimog/qwen-intel-arc/tree/e74f4af573aa934a6469d3058581b81d827a940e)
 as a Git submodule at `src/qwen-fast`. Clone with `--recurse-submodules`
 or run the initialization command above after checkout. The dashboard-only
-build can skip this step.
+build also uses this checkout for native tools. It can run without Vulkan.
 
-The [library adapter](../src/worker/engine/) builds the inference sources
-without the upstream CLI, server or tool host. The pinned revision predates
-the static API and the tiled 16K attention implementation. CMake prepares
-headers and applies [the attention and expert cache changes](../src/worker/engine/arc-16k.patch)
-in the build directory. The upstream checkout stays clean. When changing
-the pin, review this patch and rerun the worker benchmark.
+The [library adapter](../src/worker/engine/) builds the upstream C API in
+library-only mode with the fixed 16,384-token context. CMake applies
+[Arc cache tuning](../src/worker/engine/arc-cache.patch) to build copies.
+The [tool host](../src/tools/) compiles the submodule's tool registry,
+MCP, article reader and filesystem providers with a [small patch](../src/tools/host.patch)
+for dynamic plugin discovery and the Concentrate MCP name. Upstream plugins
+exporting `tool_<filename>` become shared modules automatically. The checkout
+stays clean. Review both patches and rerun the tests when changing the pin.
 
 The [worker](../src/worker/worker.cpp) owns the model. The [tool host](../src/tools/)
 and [C++ adapter](../src/attached_tools.cpp) stay in Concentrate. Other CMake
 projects can use `add_subdirectory` on `src/worker/engine` and link the
-`qwen_fast` target. The [public header](../src/worker/engine/include/qwen_fast.h)
+`qwen_fast` target. The [public header](../src/qwen-fast/include/qwen_fast.h)
 describes its lifetime.
 
 Build the archive independently or test the actual worker from the repository root.
@@ -73,8 +75,8 @@ and tool latency are excluded. A long chat or different routing can change throu
 
 The [shader build](../src/worker/engine/CMakeLists.txt) compiles and embeds 44
 SPIR-V variants. On supported Intel Arc devices the engine selects striped
-dense weights, hardware DP4A and the [fused MoE down projection](https://github.com/charlesneimog/qwen-intel-arc/blob/8f12039dde2937cab2ade97feb41263a41b5beb8/shaders/iq.comp).
-The [memory planner](../src/worker/engine/arc-16k.patch) fits complete layers
+dense weights, hardware DP4A and the [fused MoE down projection](https://github.com/charlesneimog/qwen-intel-arc/blob/e74f4af573aa934a6469d3058581b81d827a940e/shaders/iq.comp).
+The [memory planner](../src/worker/engine/arc-cache.patch) fits complete layers
 first, then uses spare space for additional expert slots. It reuses
 file-backed pages for small spills when memory permits. Larger spills can
 fall back to direct reads. The default batch of 128 controls temporary
@@ -118,11 +120,17 @@ as newline-delimited JSON. The standalone commands `build/concentrate-tools list
 and `build/concentrate-tools mcp` work without a running dashboard. The latter
 serves MCP tools over stdio.
 
+New interactive chats use the selected agent's tools by default. Set
+`"tools": false` on a chat request to omit local tools, plugins and public
+research for that turn. The dashboard's **Tools on** switch remembers the
+setting per conversation in the current tab. Open **Manage assistant → Tools**
+to inspect available providers. Agent permissions determine which can run.
+
 ## Adding a native plugin
 
 Each C plugin exports `concentrate_tool_v1()` from a shared library.
 The descriptor in [tools.h](../src/tools/tools.h) provides a name, description,
-argument schema and three lifecycle callbacks. See the [UTC clock](../src/tools/plugins/time.c).
+argument schema and three lifecycle callbacks. See the [UTC clock](../src/qwen-fast/src/tools/plugins/time.c).
 The loader initializes each module once per process and finishes it before
 closing the library. Only load trusted code. Native modules have the host's
 privileges. The filesystem tools use a separate read-only bubblewrap sandbox.
@@ -158,7 +166,7 @@ const CtTool *concentrate_tool_v1(void) {
 Compile and test the module independently.
 
 ```sh
-cc -shared -fPIC -Isrc/tools echo.c -o build/tools/echo.so $(pkg-config --cflags --libs json-c)
+cc -shared -fPIC -Isrc/tools -Ibuild/src/tools echo.c -o build/tools/echo.so $(pkg-config --cflags --libs json-c)
 ./build/concentrate-tools json '{"name":"echo","arguments":{"text":"hello"}}'
 ```
 

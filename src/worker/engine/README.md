@@ -25,7 +25,7 @@ The target supplies the public header and link dependencies.
 
 ## Use
 
-Call the [C API](include/qwen_fast.h) from a dedicated worker process.
+Call the [C API](../../qwen-fast/include/qwen_fast.h) from a dedicated worker process.
 Initialize once, serialize requests and exit after releasing the model.
 A fatal GPU or model error can terminate the process.
 
@@ -50,7 +50,7 @@ calls. A matching system prefix can reuse the worker's saved state.
 
 ## Implementation
 
-- [C entry points](src/qwen_fast.c) and [generation loop](src/generation.h)
-- [Build preparation](prepare.cmake) and [changes for 16K attention and expert caching](arc-16k.patch)
-- [Upstream engine, GPU code and quantization](https://github.com/charlesneimog/qwen-intel-arc/tree/8f12039dde2937cab2ade97feb41263a41b5beb8/src)
-- [Upstream GLSL and fused expert kernels](https://github.com/charlesneimog/qwen-intel-arc/tree/8f12039dde2937cab2ade97feb41263a41b5beb8/shaders)
+- [C entry points](../../qwen-fast/src/qwen_fast.c) and [generation loop](../../qwen-fast/src/generation.h)
+- [Build preparation](prepare.cmake) and [Arc expert cache tuning](arc-cache.patch)
+- [Upstream engine, GPU code and quantization](https://github.com/charlesneimog/qwen-intel-arc/tree/e74f4af573aa934a6469d3058581b81d827a940e/src)
+- [Upstream GLSL and fused expert kernels](https://github.com/charlesneimog/qwen-intel-arc/tree/e74f4af573aa934a6469d3058581b81d827a940e/shaders)
