@@ -1,0 +1,78 @@
+--- a/registry.h
++++ b/registry.h
+@@ -14,15 +14,19 @@
+ #undef TEXT
+ #undef NUMBER
+ 
+-#define QWEN_PLUGIN(symbol) extern const Tool symbol;
+-#include "tool_plugins.h"
+-#undef QWEN_PLUGIN
++#include <dirent.h>
++#include <dlfcn.h>
++#include <limits.h>
++#include <unistd.h>
+ 
+ static Json *http_execute(Json *, const ToolContext *, char[160]);
+ static Json *local_execute(Json *, const ToolContext *, char[160]);
+ #define BUILTIN(name_, desc_, fields_, fn_)                                                        \
+     &(const Tool){.name = name_, .description = desc_, .fields = fields_, .execute = fn_}
+-static const Tool *const registry[] = {
++enum { FIRST_PLUGIN = CLANG_TIDY + 1, CAPACITY = FIRST_PLUGIN + 128 };
++static void *modules[CAPACITY];
++static int registry_count = FIRST_PLUGIN;
++static const Tool *registry[CAPACITY] = {
+     [WEB] = BUILTIN("web_search", "Search the web via SearXNG.", query_args, http_execute),
+     [WIKI] = BUILTIN("wikipedia", "Find encyclopedia articles.", query_args, http_execute),
+     [MATH] =
+@@ -41,12 +45,11 @@
+     [FIND] = BUILTIN("find", "Find local files matching a name pattern.", find_args, local_execute),
+     [STAT] = BUILTIN("stat", "Show local file metadata.", path_args, local_execute),
+     [CLANG_TIDY] = BUILTIN("clang_tidy", "Run local C diagnostics.", path_args, local_execute),
+-#define QWEN_PLUGIN(symbol) &symbol,
+-#include "tool_plugins.h"
+-#undef QWEN_PLUGIN
++
+ };
+ #undef BUILTIN
+-enum { UNKNOWN = sizeof registry / sizeof *registry };
++#define UNKNOWN registry_count
++#include "loader.h"
+ 
+ static int available_to(int id, ToolKeys keys) {
+     return id >= 0 && id < UNKNOWN && (id != YOUTUBE || keys.youtube) &&
+@@ -56,9 +59,14 @@
+ static void finish_modules(int n) {
+     while (n > 0) {
+         const Tool *t = registry[--n];
+-        if (t->finish)
+-            t->finish();
++        if (t->finish) t->finish();
++        if (modules[n]) {
++            dlclose(modules[n]);
++            modules[n] = NULL;
++            registry[n] = NULL;
++        }
+     }
++    registry_count = FIRST_PLUGIN;
+ }
+ static void start_modules(void) {
+     for (int i = 0; i < UNKNOWN; i++) {
+@@ -72,6 +80,7 @@
+             exit(1);
+         }
+     }
++    load_plugins();
+ }
+ Json *tools_list(ToolKeys keys) {
+     Json *list = json_object_new_array();
+--- a/mcp.c
++++ b/mcp.c
+@@ -53,7 +53,7 @@
+     if (!strcmp(method, "initialize")) {
+         Json *caps = json_object_new_object(), *info = json_object_new_object();
+         set(caps, "tools", json_object_new_object());
+-        set(info, "name", str("qwen-fast"));
++        set(info, "name", str("concentrate"));
+         set(info, "version", str("1.0"));
+         set(result, "protocolVersion", str("2025-06-18"));
+         set(result, "serverInfo", info);
