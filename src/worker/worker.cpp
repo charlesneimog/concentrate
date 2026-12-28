@@ -23,6 +23,13 @@ static bool writeAll(const void *data, size_t n) {
     return true;
 }
 static bool frame(int32_t size) { return writeAll(&size, sizeof size); }
+#ifdef QWEN_FAST_HAS_PROGRESS
+static void progress(qwen_phase phase, int current, int total, void *) {
+    // Negative frame followed by two counts. No intermediate text is sent.
+    int32_t code = phase == QF_PREFILL ? -3 : phase == QF_THINKING ? -4 : -5;
+    if (!frame(code) || !frame(current) || !frame(total)) _exit(1);
+}
+#endif
 static ssize_t output(void *, const char *bytes, size_t n) {
     if (n && (!frame(static_cast<int32_t>(n)) || !writeAll(bytes, n)))
         _exit(1);
@@ -57,8 +64,15 @@ int main(int argc, char **argv) {
                                                     : QF_TOOL;
                 messages.push_back({r, s.c_str()});
             }
+#ifdef QWEN_FAST_HAS_PROGRESS
+            status = qwen_fast_generate_ex(engine, messages.data(), messages.size(),
+                                           request.at("limit").get<int>(), out,
+                                           request.value("routing", false),
+                                           request.value("progress", false) ? progress : nullptr, nullptr);
+#else
             status = qwen_fast_generate(engine, messages.data(), messages.size(),
                                         request.at("limit").get<int>(), out);
+#endif
         } catch (const std::exception &) {
         }
         if (!frame(status < 0 ? -1 : status ? -2 : 0))

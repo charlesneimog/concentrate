@@ -561,10 +561,11 @@ void Assistant::Evaluate(const Job &job, const Json &config) {
             "events, selected task, open tasks, confirmed outcomes, desktop history and objectives. "
             "Account for meetings, breaks, offline work, schedule changes, missing data and unexpected responsibilities.";
         if (focus)
-            instructions += " Help the user stay on the selected task. Compare recorded activities "
-                            "with that task over this interval. Describe observed progress or blockers "
-                            "briefly. If there is sustained drift, gently redirect to one concrete "
-                            "next step on that task. Avoid unrelated brainstorming or new projects.";
+            instructions += " Help the user stay on the selected task. Compare the intended deliverable "
+                            "with the observed interval. Respect breaks, offline work and supporting research. "
+                            "If aligned, preserve momentum without interrupting. For sustained drift, "
+                            "suggest one small action on the deliverable. If evidence is weak, state "
+                            "what is unknown. Avoid unrelated suggestions.";
         auto schema = EvaluationSchema();
         if (planning) {
             instructions +=

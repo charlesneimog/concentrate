@@ -15,7 +15,10 @@ struct ModelOptions {
     bool operator==(const ModelOptions &) const = default;
 };
 
-using Output = std::function<void(const std::string &)>;
+struct Output : std::function<void(const std::string &)> {
+    using std::function<void(const std::string &)>::function;
+    std::function<void(const nlohmann::json &)> activity;
+};
 using Chat = std::function<nlohmann::json(const nlohmann::json &, const nlohmann::json &,
                                           const Output &, const std::string &)>;
 

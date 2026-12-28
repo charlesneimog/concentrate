@@ -119,36 +119,104 @@ export function sourceList(output, live = false) {
     };
 }
 
+// Show observed operations and counts. No model-generated explanation
+// or private task data is used to construct the research log.
 export function thinking(output, provider) {
     const sources = sourceList(output, true);
-    const progress = document.createElement("div");
-    progress.className = "ai-thinking";
-    progress.setAttribute("role", "status");
-    progress.innerHTML = '<span class="ai-dots" aria-hidden="true"><i></i><i></i><i></i></span>';
-    const label = document.createElement("span");
-    progress.append(label);
+    const progress = document.createElement("section");
+    progress.className = "ai-progress";
+    progress.innerHTML = `
+        <div class="ai-thinking">
+            <span class="ai-dots" aria-hidden="true"><i></i><i></i><i></i></span>
+            <span class="ai-step" role="status"></span>
+            <span class="ai-elapsed" aria-hidden="true"></span>
+        </div>
+        <div class="ai-step-detail"></div>
+        <progress aria-label="Prompt tokens processed" hidden></progress>
+        <ol class="ai-research-log"></ol>`;
     output.before(progress);
-    label.textContent = "Thinking";
-
+    const label = progress.querySelector(".ai-step");
+    const detail = progress.querySelector(".ai-step-detail");
+    const timer = progress.querySelector(".ai-elapsed");
+    const bar = progress.querySelector("progress");
+    const log = progress.querySelector("ol");
+    const start = performance.now();
+    const clock = () => {
+        const secs = Math.floor((performance.now() - start) / 1000);
+        timer.textContent = secs < 60 ? secs + "s" : Math.floor(secs / 60) + "m " + secs % 60 + "s";
+    };
+    clock();
+    const interval = setInterval(clock, 1000);
+    let finished = false;
+    function step(title, subtitle = "") {
+        label.replaceChildren(...(Array.isArray(title) ? title : [title]));
+        detail.textContent = subtitle;
+        bar.hidden = true;
+    }
+    step("Preparing your request");
+    function record(host, text) {
+        if (log.lastElementChild?.dataset.line === text) return;
+        const row = document.createElement("li");
+        row.dataset.line = text;
+        if (host) row.append(favicon(host, true));
+        const description = document.createElement("span");
+        description.textContent = text;
+        row.append(description);
+        log.append(row);
+        if (log.children.length > 4) log.firstChild.remove();
+    }
     function update(event) {
+        if (finished) return;
+        const { phase, current, total } = event;
+        if (phase) {
+            if (phase === "loading") step("Loading the model");
+            if (phase === "prefill" || phase === "routing") {
+                step(phase === "routing" ? "Choosing tools" : "Reading context",
+                    total ? current.toLocaleString() + " of " + total.toLocaleString() + " prompt tokens" : "");
+                if (total && current < total) {
+                    bar.max = total;
+                    bar.value = current;
+                    bar.hidden = false;
+                }
+            }
+            if (phase === "thinking") step("Thinking", current.toLocaleString() + " reasoning tokens");
+            if (phase === "answer") step("Writing the answer", current.toLocaleString() + " reasoning tokens");
+            return;
+        }
         if (!event.tool || event.warning) return;
         sources(event);
+        const name = event.tool;
+        const service = name === "web_search" ? providers[event.provider || provider] :
+            services[name.startsWith("wikipedia") ? "wikipedia" : name];
+        const query = research.has(name) && typeof event.query === "string" ? event.query.slice(0, 240) : "";
         if (event.state !== "running") {
-            label.textContent = event.error ? "Checking what’s available" :
-                research.has(event.tool) ? "Reviewing sources" : "Preparing a reply";
+            if (event.error || event.state === "failed") {
+                record(null, name.replaceAll("_", " ") + " failed");
+                step("Checking available evidence");
+            } else if (research.has(name)) {
+                const n = event.sources?.length;
+                if (query || n) record(service?.[1], [query, n && (n + (n === 1 ? " source" : " sources"))]
+                    .filter(Boolean).join(" · "));
+                step("Reviewing sources");
+            } else {
+                record(null, "Checked " + name.replace(/^concentrate_get_/, "").replaceAll("_", " "));
+                step("Preparing a reply");
+            }
             return;
         }
         const host = publicLink(event.page)?.hostname;
-        const service = event.tool === "web_search" ? providers[event.provider || provider] :
-            research.has(event.tool) && services[event.tool.startsWith("wikipedia") ? "wikipedia" : event.tool];
-        if (host) label.replaceChildren("Reading ", favicon(host, true), host);
-        else if (service) label.replaceChildren("Searching ", favicon(service[1], true), service[0]);
-        else if (event.tool === "math_search") label.textContent = "Checking math references";
-        else if (event.tool === "fetch" || event.tool === "web_fetch") label.textContent = "Opening page";
-        else if (research.has(event.tool)) label.textContent = "Searching the web";
-        else if (event.tool.startsWith("concentrate_get_")) label.textContent = "Checking " +
-            event.tool.slice("concentrate_get_".length).replaceAll("_", " ");
-        else label.textContent = "Using " + event.tool.replaceAll("_", " ");
+        if (host) {
+            step(["Reading ", favicon(host, true), host]);
+            record(host, "Opening " + host);
+        } else if (service) step(["Searching ", favicon(service[1], true), service[0]], query);
+        else if (name === "math_search") step("Checking math references", query);
+        else if (name === "fetch" || name === "web_fetch") step("Opening page");
+        else if (research.has(name)) step("Researching the question", query);
+        else step("Checking " + name.replace(/^concentrate_get_/, "").replaceAll("_", " "));
     }
-    return { update, finish: () => progress.remove() };
+    return { update, finish() {
+        finished = true;
+        clearInterval(interval);
+        progress.remove();
+    } };
 }

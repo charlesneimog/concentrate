@@ -320,7 +320,7 @@ export class AssistantView {
         if (section === "Tools") {
             const { tools } = await request("tools");
             if (this.section !== section) return;
-            const actions = card(this.panel, `<h3>Qwen Intel Arc · ${tools.length} tools</h3>
+            const actions = card(this.panel, `<h3>Intel Arc · ${tools.length} tools</h3>
                 <p>New chats start with tools on. Agents control which tools the model can use.
                 File access requires the files permission. Public lookups run separately from chat history.</p>`);
             button(actions, "Edit agent permissions", () => this.open("Agents"));
@@ -395,7 +395,8 @@ export class AssistantView {
         picker.replaceChildren();
         if (!this.selectedModel) picker.add(new Option("Select a model", ""));
         for (const [path, name] of this.models) {
-            const label = name.replace(/^(Qwen3\.[56])-35B-A3B-UD-(IQ[\w]+)$/, "$1 · 35B · $2");
+            const label = name.replace(/^(Qwen3\.[56])-35B-A3B-UD-(IQ[\w]+)$/, "$1 · 35B · $2")
+                .replace(/^MiniCPM5-15B-A2\.5B-Q4_K_M$/, "MiniCPM5 · 15B · Q4_K_M");
             picker.add(new Option(label + (path === saved ? " (default)" : ""), path));
         }
         picker.add(new Option("Model settings…", "settings"));
@@ -437,7 +438,8 @@ export class AssistantView {
         const addSources = row.tools?.length && sourceList(body);
         for (const tool of row.tools || []) {
             addSources(tool);
-            node.insertAdjacentHTML("beforeend", `<details><summary title="${escape(tool.tool)}">${escape(toolTitle(tool.tool))} · ${escape(tool.state)}</summary>
+            const query = typeof tool.query === "string" ? tool.query : "";
+            node.insertAdjacentHTML("beforeend", `<details><summary title="${escape(tool.tool)}">${escape(toolTitle(tool.tool))} · ${escape(tool.state)}${query ? " · " + escape(query.slice(0, 120)) : ""}</summary>
                 <pre>${pretty(tool.arguments)}\n${pretty(tool.result)}</pre></details>`);
         }
         if (row.metadata?.error && !user) node.insertAdjacentHTML("beforeend", `<p class="text-red-500">${escape(row.metadata.error)}</p>`);
@@ -652,7 +654,7 @@ export class AssistantView {
                 unload_minutes: "Unload after minutes (0 immediately)",
             }).map(([key, label]) => input(label, key, model[key], "number")).join("") + "</div>" +
             select("Public search provider", "provider", ["searxng", "duckduckgo", "brave", "google"], model.provider) +
-            "<p>Qwen Fast · 16,384 tokens · greedy decoding. Save the model path before loading.</p>";
+            "<p>Intel Arc · 16,384 tokens · greedy decoding. Save the model path before loading.</p>";
         const actions = form(this.panel, "Local model", fields, "Save default", async (data) => {
             await request("model", data);
             if (!this.id) this.chatModel = null;

@@ -81,7 +81,22 @@
         color: var(--ai-muted); font-size: .875rem; min-height: 1.8rem; gap: .65rem;
         overflow-wrap: anywhere;
     }
-    .ai-thinking .ai-dots { gap: .24rem; }
+    .ai-progress {
+        max-width: 38rem; margin: .75rem 0; padding: .7rem .95rem;
+        border-radius: .7rem; background: var(--ai-panel); border: 1px solid var(--ai-line);
+        font-size: .83rem; color: var(--ai-muted); overflow-wrap: anywhere;
+    }
+    .ai-thinking .ai-step { font-weight: 600; color: var(--ai-text); min-width: 0; }
+    .ai-thinking .ai-dots { gap: .24rem; flex: none; }
+    .ai-elapsed { margin-left: auto; font-variant-numeric: tabular-nums; white-space: nowrap; }
+    .ai-step-detail:not(:empty) { margin: .3rem 0; font-variant-numeric: tabular-nums; }
+    .ai-progress progress { accent-color: var(--ai-accent); width: 100%; height: .32rem; }
+    .ai-research-log:not(:empty) {
+        border-top: 1px solid var(--ai-line); padding-top: .5rem; margin-top: .6rem;
+        display: grid; gap: .4rem; list-style: none;
+    }
+    .ai-research-log li { display: flex; align-items: center; gap: .5rem; }
+    .ai-progress [hidden], .ai-research-log:empty { display: none; }
     .ai-dots i {
         width: .38rem; height: .38rem; border-radius: 50%; background: var(--ai-accent);
         animation: ai-pulse 1.25s ease-in-out infinite;

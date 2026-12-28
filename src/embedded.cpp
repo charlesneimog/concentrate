@@ -87,13 +87,23 @@ class Worker {
         return n;
     }
 
-    std::string generate(const Json &messages, int limit, const Output &output) {
-        auto request = Json{{"messages", messages}, {"limit", limit}}.dump() + "\n";
+    std::string generate(const Json &messages, int limit, const Output &output, bool routing = false) {
+        auto request = Json{{"messages", messages}, {"limit", limit}, {"routing", routing},
+                            {"progress", bool(output.activity)}}.dump() + "\n";
         transfer(request.data(), request.size(), true);
         std::string text;
         size_t sent = 0;
         for (;;) {
             int32_t size = frame();
+            if (size >= -5 && size <= -3 && output.activity) {
+                int current = frame(), total = frame();
+                if (current < 0 || current > total || total > 16384)
+                    throw std::runtime_error("Invalid model progress");
+                const char *phase = routing ? "routing" :
+                    size == -3 ? "prefill" : size == -4 ? "thinking" : "answer";
+                output.activity({{"phase", phase}, {"current", current}, {"total", total}});
+                continue;
+            }
             if (size == -1)
                 throw std::invalid_argument(
                     "Prompt exceeds the 16,384-token context or contains invalid text");
@@ -187,7 +197,9 @@ class Worker {
         }
         if (schema.empty() && !tools.empty() && calls < 6) {
             std::string catalog =
-                "Select at most one tool needed to answer the latest question. "
+                "Select a tool only when needed. For a next step, refocus, editing or a "
+                "self-contained question, return [] when the supplied context is enough. "
+                "A selected task and recent activity are already supplied for local focus checks. "
                 "Return only [] if no tool is needed or the results already suffice. "
                 "Otherwise return only [{\"name\":\"tool_name\",\"arguments\":{}}] with the "
                 "required arguments. "
@@ -216,7 +228,9 @@ class Worker {
             }
             auto routing = prompt;
             routing[0]["content"] = catalog;
-            auto decision = Json::parse(structured(generate(routing, 256, {})), nullptr, false);
+            Output selector;
+            selector.activity = out.activity;
+            auto decision = Json::parse(structured(generate(routing, 256, selector, true)), nullptr, false);
             if (decision.is_array() && decision.size() == 1)
                 decision = Json(decision.front());
             if (decision.is_object() && decision.size() == 2 && decision.contains("name") &&
