@@ -86,7 +86,7 @@
         border-radius: .7rem; background: var(--ai-panel); border: 1px solid var(--ai-line);
         font-size: .83rem; color: var(--ai-muted); overflow-wrap: anywhere;
     }
-    .ai-thinking .ai-step { font-weight: 600; color: var(--ai-text); min-width: 0; }
+    .ai-thinking .ai-step { font-weight: 600; color: inherit; min-width: 0; }
     .ai-thinking .ai-dots { gap: .24rem; flex: none; }
     .ai-elapsed { margin-left: auto; font-variant-numeric: tabular-nums; white-space: nowrap; }
     .ai-step-detail:not(:empty) { margin: .3rem 0; font-variant-numeric: tabular-nums; }

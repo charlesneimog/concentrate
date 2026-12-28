@@ -434,6 +434,13 @@ export class AssistantView {
             body.classList.add("whitespace-pre-wrap");
             body.textContent = row.content;
         } else renderReply(body, row.content, copy);
+        if (!user && Number.isFinite(row.metadata?.elapsed_s)) {
+            const stats = document.createElement("small");
+            const tokens = row.metadata.reasoning_tokens;
+            stats.textContent = [tokens && (tokens.toLocaleString() + " reasoning tokens"),
+                row.metadata.elapsed_s.toFixed(1) + "s total"].filter(Boolean).join(" · ");
+            header.append(stats);
+        }
         if (row.content) copy(header, row.content);
         const addSources = row.tools?.length && sourceList(body);
         for (const tool of row.tools || []) {

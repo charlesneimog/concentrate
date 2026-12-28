@@ -1023,6 +1023,9 @@ void Assistant::ChatTurn(const Job &job, const Json &config) {
         }
         Events report = [&](Json event) {
             CheckCancelled();
+            if (event.value("phase", "") == "answer") {
+                meta["reasoning_tokens"] = meta.value("reasoning_tokens", 0) + event.value("current", 0);
+            }
             if (event.contains("result")) {
                 if (online || automatic)
                     webTurn.Observe(event);
@@ -1134,7 +1137,9 @@ void Assistant::ChatTurn(const Job &job, const Json &config) {
             session.system +=
                 "\nYour job is to keep the user on their selected task. Answer the request first. "
                 "Use the latest task and the user's stated progress. For a focus check or restart, "
-                "give one small action that produces part of the deliverable. If the task is unclear, "
+                "give one small action that produces part of the deliverable. Start with a verb and "
+                "name the task or artifact. Omit preambles and do not require progress data to "
+                "suggest a next step. If the task is unclear, "
                 "ask what to resume. Respect breaks, supporting work and explicit changes of goal. "
                 "Gently redirect sustained drift. Avoid unsolicited brainstorming or extra projects.";
         }
@@ -1167,5 +1172,6 @@ void Assistant::ChatTurn(const Job &job, const Json &config) {
         m_Db.SaveTurn(id, prompt, answer, meta, tools);
         throw;
     }
+    meta["elapsed_s"] = std::max(0.0, Now() - meta.at("started").get<double>());
     m_Db.SaveTurn(id, prompt, answer, meta, tools);
 }
