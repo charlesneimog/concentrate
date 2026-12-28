@@ -119,6 +119,7 @@ class SQLite {
     Json ExportExchange(std::int64_t id, const std::string &space, std::int64_t through);
     void MarkExported(std::int64_t id, const std::string &space, std::int64_t message, const std::string &object);
     Json Messages(std::int64_t id, int limit, int offset, bool details);
+    Json FocusCategories(double from, double to);
     Json Activity(double from, double to, int limit);
     Json Accountability(double from, double to);
     Json AccessContext(const std::string &domain, const std::string &route, const std::string &task);

@@ -19,6 +19,7 @@
 
         <link rel="icon" type="image/svg+xml" href="/favicon.svg" sizes="any" />
         <link rel="stylesheet" href="/style.css" />
+        <link rel="stylesheet" href="/render/katex.min.css" />
     </head>
     <body
         class="font-display bg-white dark:bg-gray-900 text-gray-900 dark:text-white antialiased overflow-hidden h-screen flex flex-col md:flex-row"
@@ -149,23 +150,6 @@
             <a href="#pomodoro" data-view="pomodoro" class="nav-link rounded px-2 py-1">Pomodoro</a>
             <a href="#behavior" data-view="behavior" class="nav-link rounded px-2 py-1">Behavior</a>
         </nav>
-        <button id="ai-shade" aria-label="Close sidebar"></button>
-        <aside id="ai-rail" aria-label="Chat navigation">
-            <div class="arc-brand"><span data-arc="spark"></span>Concentrate</div>
-            <button id="ai-new" data-arc="plus">New chat</button>
-            <label class="arc-search" data-arc="search"><input id="ai-search" type="search" placeholder="Search chats" aria-label="Search chats" maxlength="200"></label>
-            <div class="arc-caption">Chat history<button id="ai-history" title="Manage chat history" aria-label="Manage chat history" data-arc="more"></button></div>
-            <nav id="ai-recent" aria-label="Recent conversations"></nav>
-            <div class="arc-caption">Workspace</div>
-            <nav id="ai-workspace" aria-label="Workspace">
-                <a href="#agenda" class="nav-link" data-view="agenda" data-arc="calendar">Agenda</a>
-                <a href="#tasks" class="nav-link" data-view="tasks" data-arc="tasks">Tasks</a>
-                <a href="#history" class="nav-link" data-view="history" data-arc="clock">Activity history</a>
-                <a href="#pomodoro" class="nav-link" data-view="pomodoro" data-arc="timer">Pomodoro</a>
-                <a href="#behavior" class="nav-link" data-view="behavior" data-arc="chart">Behavior</a>
-            </nav>
-            <button id="ai-settings" data-arc="sliders">Model settings</button>
-        </aside>
         <main class="flex-1 flex flex-col min-w-0 overflow-y-auto bg-white dark:bg-gray-900 relative">
             <section id="view-agenda" class="hidden h-full min-w-0">
                 <header class="agenda-row">
@@ -194,14 +178,13 @@
             <div id="ai-full" class="contents"></div>
             <section id="view-assistant" class="min-w-0 h-full">
                 <header id="ai-header">
-                    <button id="ai-toggle" data-arc="panel" aria-controls="ai-rail" aria-label="Toggle sidebar"></button>
                     <button id="ai-expand" hidden>Expand</button>
                     <button id="ai-back" data-arc="back" aria-label="Back to chat" hidden></button>
-                    <h2 id="ai-title">New chat</h2>
+                    <h2 id="ai-title" class="text-3xl font-bold tracking-tight">AI Chat</h2>
+                    <button id="ai-toggle" data-arc="clock" aria-label="Chat history" title="Chat history"></button>
                     <button id="ai-quick" data-arc="plus" aria-label="New chat" title="New chat"></button>
                     <span id="ai-status" role="status"></span>
                     <button id="ai-power" disabled>Load model</button>
-                    <button id="ai-theme" aria-label="Switch theme" title="Switch theme"></button>
                     <details id="ai-manage">
                         <summary data-arc="settings" aria-label="Manage assistant" title="Manage assistant"></summary>
                         <nav id="ai-nav" aria-label="Assistant"><button id="ai-pause">Pause automation</button></nav>
@@ -209,15 +192,22 @@
                 </header>
                 <p id="ai-error" class="text-red-600 dark:text-red-400" role="alert" hidden></p>
                 <div id="ai-chat" class="arc-empty">
-                    <svg id="ai-wave" viewBox="0 0 1100 380" preserveAspectRatio="none" aria-hidden="true">
-                        <defs><linearGradient id="arc-fade">
-                            <stop stop-color="#957aff" stop-opacity=".56"/><stop offset=".39" stop-color="#94b0ff" stop-opacity="0"/>
-                            <stop offset=".61" stop-color="#9e8aff" stop-opacity="0"/><stop offset="1" stop-color="#629eff" stop-opacity=".58"/>
-                        </linearGradient></defs>
-                    </svg>
-                    <div id="ai-welcome"><span data-arc="spark"></span><h3>What can I help with?</h3></div>
+                    <div id="ai-focus">
+                        <div id="ai-welcome">
+                            <div id="ai-task-label" data-arc="tasks">Current task</div>
+                            <h3 id="ai-task"></h3>
+                            <p id="ai-purpose"></p>
+                            <button id="ai-choose" data-arc="tasks">Choose a task</button>
+                        </div>
+                        <div id="ai-ideas">
+                            <button data-arc="chart" data-prompt="Compare my recent activity with my current task. Am I on track?">Check my focus</button>
+                            <button data-arc="tasks" data-prompt="What is one small step I can take now to move my current task forward?">Next step</button>
+                            <button data-arc="clock" data-prompt="Review the last 30 minutes of recorded activity. What helped or interrupted my task?">Review activity</button>
+                        </div>
+                    </div>
                     <div id="ai-thread" aria-label="Conversation" tabindex="0"></div>
                     <form id="ai-compose">
+                        <p id="ai-evidence" class="ai-muted"></p>
                         <div id="ai-public" hidden>
                             <label>Research source <select id="ai-source">
                                 <option value="web_search">Search provider</option>
@@ -232,7 +222,7 @@
                             <label>Public query, title or URL <input id="ai-lookup" maxlength="512" autocomplete="off"></label>
                             <p>Only this lookup goes online. Keep it free of personal data. Research starts without chat history.</p>
                         </div>
-                        <textarea rows="1" id="ai-input" aria-label="Message" placeholder="Ask Concentrate anything…" maxlength="24000"></textarea>
+                        <textarea rows="1" id="ai-input" aria-label="Message" placeholder="Ask about your current task…" maxlength="24000"></textarea>
                         <div id="ai-toolbar">
                             <span data-arc="cpu" class="arc-cpu"></span>
                             <select id="ai-model" aria-label="Chat model"></select>
@@ -251,11 +241,6 @@
                             <button id="ai-send" class="primary" aria-label="Send message" data-arc="send"></button>
                         </div>
                     </form>
-                    <div id="ai-ideas">
-                        <button data-arc="calendar" data-prompt="Help me plan my day based on my tasks and calendar.">Plan my day</button>
-                        <button data-arc="code" data-prompt="Help me write code that ">Write code</button>
-                        <button data-arc="book" data-prompt="Explain this topic in simple terms: ">Explain a topic</button>
-                    </div>
                 </div>
                 <div id="ai-panel" hidden></div>
             </section>
@@ -1055,6 +1040,17 @@
             </section>
         </main>
 
+        <aside id="ai-rail" aria-label="Chat history" class="w-80 flex-col bg-white dark:bg-gray-800 border-l border-gray-200 dark:border-gray-700 p-6 gap-4">
+            <div class="flex items-center justify-between">
+                <h3 class="text-base font-semibold tracking-tight">Chat History</h3>
+                <button id="ai-history" title="Manage chat history" aria-label="Manage chat history" data-arc="more"></button>
+            </div>
+            <button id="ai-new" data-arc="plus">New chat</button>
+            <label class="arc-search" data-arc="search"><input id="ai-search" type="search" placeholder="Search chats" aria-label="Search chats" maxlength="200"></label>
+            <nav id="ai-recent" aria-label="Recent conversations"></nav>
+            <button id="ai-settings" data-arc="sliders">Model settings</button>
+        </aside>
+
         <aside
             id="tasks-aside"
             class="w-80 hidden flex-col overflow-y-auto bg-white dark:bg-gray-800 border-l border-gray-200 dark:border-gray-700"
@@ -1444,6 +1440,12 @@
         </div>
 
         <script src="/markdown.js"></script>
+        <script src="/render/katex.min.js"></script>
+        <script src="/render/highlight.min.js"></script>
+        <script src="/render/glsl.min.js"></script>
+        <script src="/render/latex.min.js"></script>
+        <script src="/render/cmake.min.js"></script>
+        <script src="/render/lisp.min.js"></script>
         <script type="module" src="/main.js"></script>
     </body>
 </html>

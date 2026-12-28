@@ -452,12 +452,17 @@ void Concentrate::RunMainLoop() {
                 if (status == ActivityStatus::Active) estimates = m_Adaptive->AssessmentContext();
             }
             Json current = {{"status", ActivityStatusName(status)}};
+            // Task selection is independent of compositor focus, including during breaks.
+            if (mode == MonitoringMode::On) {
+                current["task"] = planned && !planned->title.empty() ? planned->title
+                                  : manual ? manual->title : "";
+                current["task_id"] = planned ? planned->id : activity.task;
+            }
             if (status == ActivityStatus::Active && measured.valid) {
                 current.update({{"app", m_RawWindow.app_id}, {"title", measured.title},
                     {"window_id", measured.window_id}, {"website", activity.subject},
                     {"focus", pomodoro == PomodoroPhase::Focus}, {"titles", titles},
-                    {"task", planned ? planned->title : manual ? manual->title : ""},
-                    {"task_id", activity.task}, {"route", activity.route}, {"behavior", estimates},
+                    {"route", activity.route}, {"behavior", estimates},
                     {"project", activity.project},
                     {"category", measured.category}, {"state", focusState},
                     {"postponed", postponed}, {"exempt", postponed || activity.ignored || activity.recurring || activity.relevance >= .7}});
@@ -639,6 +644,8 @@ void Concentrate::PublishLive() {
         live = {{"current", mode == MonitoringMode::On ? WindowJson(m_Fw, m_CurrentState) : Json::object()},
                 {"monitoring_enabled", mode == MonitoringMode::On}, {"monitoring_mode", ModeName(mode)},
                 {"task_id", m_TaskId}, {"task_version", m_TaskVersion}, {"task_error", m_TaskError},
+                {"task_title", !m_Task->title.empty() ? m_Task->title :
+                               m_ManualTask ? m_ManualTask->title : ""},
                 {"task_ready", m_TaskDocument.is_object()},
                 {"data_version", m_DataVersion}, {"pomodoro_version", m_PomodoroVersion}};
     }

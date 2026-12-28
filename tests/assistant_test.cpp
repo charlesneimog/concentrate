@@ -1,5 +1,6 @@
 #include "assistant.hpp"
 #include "attached_tools.hpp"
+#include "http.hpp"
 #include "sqlite.hpp"
 #include "web.hpp"
 
@@ -62,6 +63,14 @@ void Storage() {
 }
 
 void Research() {
+    for (const char *host : {"localhost", "127.0.0.1", "example.com:8443", "a.local",
+                             "a.test/path", "user@host.test", "x.test?url=other.test", ""}) {
+        try {
+            Http::Favicon(host);
+            Check(false, "favicon endpoint accepted an invalid host");
+        } catch (const std::invalid_argument &) {
+        }
+    }
     Registry registry;
     WebOptions options;
     options.braveKey = "test_secret";
@@ -196,7 +205,11 @@ void Scheduler() {
     Anytype api("http://127.0.0.1", [](auto &) { return std::string{}; });
     auto now = std::time(nullptr);
     db.InsertEventNew("mpv", "Example", "Other", now - 60, now, 60, 2);
-    Json current = {{"status", "active"}, {"window_id", 3}, {"app", "mpv"},   {"title", "Example"},
+    db.InsertEventNew("draft-app", "Private title", "Writing", now - 360, now - 60, 300, 1);
+    auto clipped = db.FocusCategories(now - 90, now);
+    Check(clipped.size() == 2 && clipped[0]["unfocused_s"] == 60 &&
+          clipped[1]["focused_s"] == 30, "clip recorded intervals to chat window");
+    Json current = {{"task", "Article draft"}, {"status", "active"}, {"window_id", 3}, {"app", "mpv"},   {"title", "Example"},
                     {"website", ""},      {"focus", true},  {"exempt", false}};
     std::atomic<int> calls = 0, loads = 0;
     std::atomic<bool> wait = false, started = false, bad = true;
@@ -221,11 +234,30 @@ void Scheduler() {
                 while (wait && !cancelled)
                     std::this_thread::sleep_for(1ms);
                 if (schema.empty()) {
+                    if (messages.back()["content"] == "public question") {
+                        Check(messages.size() == 2 && !prompt.contains("Article draft") &&
+                              !prompt.contains("last_30_minutes_by_category"),
+                              "public research never receives the local snapshot or chat history");
+                        return Json{{"role", "assistant"}, {"content", "isolated"}};
+                    }
                     if (messages.back()["content"] == "/web disabled") {
-                        Check(tools.empty(), "tools off includes automatic research");
+                        Check(tools.empty() && !prompt.contains("Article draft") &&
+                              !prompt.contains("last_30_minutes_by_category"), "no automatic context with tools off");
                         out("plain");
                         return Json{{"role", "assistant"}, {"content", "plain"}};
                     }
+                    if (messages.back()["content"] == "Check without a window" ||
+                        messages.back()["content"] == "Check while paused") {
+                        const bool paused = messages.back()["content"] == "Check while paused";
+                        Check(prompt.contains("Revised article") == !paused &&
+                              prompt.contains("last_30_minutes_by_category") == !paused &&
+                              !prompt.contains("Article draft"), "fresh snapshot or no data while paused");
+                        return Json{{"role", "assistant"}, {"content", "checked"}};
+                    }
+                    Check(prompt.contains("Article draft") && prompt.contains("Writing") &&
+                          prompt.contains("\"focused_s\":300") && !prompt.contains("Private title") &&
+                          !prompt.contains("draft-app") && prompt.contains("keep the user on their selected task"),
+                          "chat receives task and activity before any tool call");
                     if (messages.back()["role"] == "user") {
                         Json function = {{"name", "concentrate_get_active_window"},
                                          {"arguments", Json::object()}};
@@ -238,6 +270,11 @@ void Scheduler() {
                     out("answer");
                     return Json{{"role", "assistant"}, {"content", "answer"}};
                 }
+                const auto context = Json::parse(messages.back()["content"].get<std::string>());
+                Check(context.at("current").at("task") == "Article draft" &&
+                      context.at("activity").at("events").dump().contains("Writing"),
+                      "scheduled review receives task and recorded activity");
+                if (bad) Check(prompt.contains("stay on the selected task"), "focus check guidance");
                 auto decision = Decision();
                 if (bad) decision["actions"].push_back({{"type", "shell"}});
                 return Json{{"role", "assistant"}, {"content", decision.dump()}};
@@ -388,6 +425,12 @@ void Scheduler() {
         Check(last["content"] == "plain" && last["tools"].empty(), "plain reply without tool calls");
     }
     {
+        httplib::Response research;
+        assistant.Stream({{"id", id}, {"agent", "general"}, {"prompt", "/web public question"}}, research);
+        idle();
+        Check(db.Messages(id, 2, 0, true).back()["content"] == "isolated", "isolated public prompt");
+    }
+    {
         httplib::Response switched;
         assistant.Stream({{"id", id}, {"agent", "activity"}, {"prompt", "Check again"},
                           {"model", "/other.gguf"}}, switched);
@@ -405,6 +448,17 @@ void Scheduler() {
         idle();
         Check(loadedPath == "/other.gguf", "reopened chat uses its last model");
     }
+    observe({{"status", "no_window"}, {"task", "Revised article"}});
+    Check(call("status", {{"focus", true}})["focus"]["selected_task"] == "Revised article",
+          "task preview independent of focused window");
+    for (const std::string prompt : {"Check without a window", "Check while paused"}) {
+        if (prompt == "Check while paused") assistant.PauseMonitoring();
+        httplib::Response response;
+        assistant.Stream({{"id", id}, {"agent", "general"}, {"prompt", prompt}}, response);
+        idle();
+        Check(db.Messages(id, 2, 0, true).back()["content"] == "checked", "general chat snapshot");
+    }
+    observe(current);
     wait = true;
     started = false;
     call("run", {{"name", "review"}});

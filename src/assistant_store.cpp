@@ -229,6 +229,43 @@ Json SQLite::Messages(std::int64_t id, int limit, int offset, bool details) {
     return result;
 }
 
+// Compact chat context. Never select window titles, app IDs (which may be
+// domains), or routes. Only count observed intervals inside the requested window.
+Json SQLite::FocusCategories(double from, double to) {
+    std::lock_guard lock(m_DbMutex);
+    Statement rows(m_Db, R"sql(
+        WITH intervals AS (
+            SELECT substr(task_category,1,64) AS category, state,
+                   min(end_time,?2)-max(start_time,?1) AS seconds
+            FROM focus_log WHERE end_time>?1 AND start_time<?2
+                AND end_time>start_time AND state IN (1,2,5)
+        )
+        SELECT category, round(sum(seconds) FILTER (WHERE state=1)),
+               round(sum(seconds) FILTER (WHERE state=2)),
+               round(sum(seconds) FILTER (WHERE state=5))
+        FROM intervals GROUP BY category ORDER BY sum(seconds) DESC, category
+    )sql");
+    rows.Bind(1, from);
+    rows.Bind(2, to);
+    Json categories = Json::array();
+    int focused = 0, unfocused = 0, unknown = 0;
+    while (rows.Row()) {
+        auto name = rows.Text(0);
+        if (categories.size() < 8 && !Secrets::Sensitive(name)) {
+            categories.push_back({{"category", name}, {"focused_s", rows.Integer(1)},
+                                  {"unfocused_s", rows.Integer(2)}, {"unknown_s", rows.Integer(3)}});
+        } else {
+            focused += rows.Integer(1);
+            unfocused += rows.Integer(2);
+            unknown += rows.Integer(3);
+        }
+    }
+    if (focused || unfocused || unknown)
+        categories.push_back({{"category", "Remaining categories"}, {"focused_s", focused},
+                              {"unfocused_s", unfocused}, {"unknown_s", unknown}});
+    return categories;
+}
+
 Json SQLite::Activity(double from, double to, int limit) {
     std::lock_guard lock(m_DbMutex);
     Json data = {{"from", from},

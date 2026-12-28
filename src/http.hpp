@@ -14,6 +14,7 @@ class Http {
 
     static std::string Page(std::string &url, const UrlCheck &check);
     static std::string Brave(const std::string &query, int count, const std::string &key);
+    static std::string Favicon(const std::string &host);
     static std::string GetOnce(const std::string &url);
 };
 

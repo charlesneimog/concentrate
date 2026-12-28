@@ -162,15 +162,9 @@ export class StateManager {
             this.refreshPomodoroTodayStats();
         }
 
-        let pageTitle = "Focus Dashboard";
-        if (view === "tasks") pageTitle = "Concentrate · Focus & Chat";
-        else if (view === "pomodoro") pageTitle = "Focus Dashboard - Pomodoro";
-        else if (view === "behavior") pageTitle = "Focus Dashboard - Behavior";
-        else if (view === "agenda") pageTitle = "Concentrate · Agenda";
-        else if (view === "assistant") pageTitle = "Concentrate · AI Chat";
-        else if (view === "history") pageTitle = "Focus Dashboard - History";
-
-        document.title = pageTitle;
+        const titles = { assistant: "AI Chat", tasks: "Focus Session", agenda: "Agenda",
+            pomodoro: "Pomodoro", behavior: "Behavior", history: "History" };
+        document.title = titles[view] ? "Concentrate · " + titles[view] : "Concentrate";
     }
 
     isPageActive() {
@@ -752,6 +746,7 @@ export class StateManager {
             this.updateFocusWarning(current);
         }
         this.syncCurrentTask();
+        if (old?.task_title !== snapshot.task_title) this.renderCurrentTask(this.lastTasks);
         if (old?.task_error !== snapshot.task_error) this.updateAnytypeWarning();
         if (old?.task_version !== snapshot.task_version) this.refreshTaskDetail().catch(console.error);
         if (old?.data_version !== snapshot.data_version && !this.statsTimer &&

@@ -144,6 +144,9 @@ add_custom_target(
     COMMAND ${CMAKE_COMMAND} -E copy_directory ${WEBUI_ASSETS_DIR}/views $<TARGET_FILE_DIR:concentrate>/views
     COMMAND ${CMAKE_COMMAND} -E copy_directory ${WEBUI_ASSETS_DIR}/utils $<TARGET_FILE_DIR:concentrate>/utils
     COMMAND ${CMAKE_COMMAND} -E copy_directory ${WEBUI_ASSETS_DIR}/api $<TARGET_FILE_DIR:concentrate>/api
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_SOURCE_DIR}/resources/searxng.png
+            $<TARGET_FILE_DIR:concentrate>/searxng.png
+    COMMAND ${CMAKE_COMMAND} -E copy_directory ${CMAKE_SOURCE_DIR}/vendor/render $<TARGET_FILE_DIR:concentrate>/render
     COMMAND ${CMAKE_COMMAND} -E copy_if_different ${MARKDOWN_JS} $<TARGET_FILE_DIR:concentrate>/markdown.js
     COMMENT "Copying webfiles")
 
@@ -219,8 +222,9 @@ install(
     RENAME markdown.LICENSE)
 
 install(FILES ${WEBUI_INDEX} ${WEBUI_ASSETS_DIR}/main.js ${CMAKE_SOURCE_DIR}/resources/favicon.svg
-              ${CMAKE_BINARY_DIR}/style.css DESTINATION share/concentrate)
+              ${CMAKE_SOURCE_DIR}/resources/searxng.png ${CMAKE_BINARY_DIR}/style.css DESTINATION share/concentrate)
 
+install(DIRECTORY ${CMAKE_SOURCE_DIR}/vendor/render DESTINATION share/concentrate)
 install(DIRECTORY ${WEBUI_ASSETS_DIR}/core ${WEBUI_ASSETS_DIR}/modules ${WEBUI_ASSETS_DIR}/views
                   ${WEBUI_ASSETS_DIR}/utils ${WEBUI_ASSETS_DIR}/api DESTINATION share/concentrate)
 

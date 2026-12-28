@@ -42,4 +42,20 @@ int main() {
     assert(!turn.Allow("web_search", {{"query", "fourth"}}));
     WebTurn fresh;
     assert(!fresh.Allow("web_fetch", {{"url", "https://example.org/a"}}));
+    assert(WebTurn::DefinitionTopic("What is OpenScofo?") == "OpenScofo");
+    assert(WebTurn::DefinitionTopic("what is my current task?").empty());
+    assert(WebTurn::DefinitionTopic("what is private@example.com").empty());
+    Json publicHistory = Json::array();
+    Chat answer = [](const Json &messages, const Json &, const Output &, const std::string &) {
+        // Even a model that would immediately answer must see real search results first.
+        assert(messages.back().at("role") == "tool" && messages.back().dump().contains("example.org/a"));
+        return Json{{"role", "assistant"}, {"content", "OK"}};
+    };
+    AgentRuntime::RunTurn(publicHistory, "what is openscofo", answer, session, [](auto &) {},
+                          [&](const Json &e) { fresh.Observe(e); },
+                          [&](const std::string &name, const Json &args) {
+                              assert(args.at("query") == "openscofo");
+                              return fresh.Allow(name, args);
+                          });
+    assert(searches == 4 && fresh.Allow("web_fetch", {{"url", "https://example.org/a"}}));
 }

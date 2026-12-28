@@ -2,6 +2,7 @@
 
 #include "tools.hpp"
 #include <algorithm>
+#include <cctype>
 #include <set>
 
 // One instance per interactive turn. No local tools or previous messages.
@@ -10,6 +11,26 @@ class WebTurn {
     std::set<std::string> queries, links, pages;
 
   public:
+    // Only used inside an already authorized, isolated public turn. For a
+    // short definition question the topic is unambiguous. Never forward the
+    // whole prompt, conversation or task as a fallback search query.
+    static std::string DefinitionTopic(std::string text) {
+        auto end = text.find_last_not_of(" \t\r\n?");
+        if (end == text.npos) return {};
+        text.resize(end + 1);
+        auto lower = text;
+        std::ranges::transform(lower, lower.begin(), [](unsigned char c) { return std::tolower(c); });
+        for (std::string_view prefix : {"what is ", "what's ", "o que é ", "o que e "}) {
+            if (!lower.starts_with(prefix)) continue;
+            const auto topic = text.substr(prefix.size());
+            if (topic.size() < 2 || topic.size() > 40 || !std::isalpha((unsigned char)topic[0]) ||
+                topic.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-+") != text.npos)
+                return {};
+            return topic;
+        }
+        return {};
+    }
+
     static void Configure(Registry &registry) {
         std::erase_if(registry.tools, [](const Tool &tool) {
             return tool.name != "web_search" && tool.name != "math_search" && tool.name != "web_fetch";

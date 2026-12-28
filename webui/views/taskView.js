@@ -262,7 +262,8 @@ export class TaskView {
         const match = tasks.find((task) => String(task.id) === this.currentTaskId);
         if (button) this.renderTaskMarkdown(match, button.closest("li"));
         const label = document.getElementById("current-task");
-        if (label) label.textContent = match ? `Current task: ${match.title || "(task)"}` : "Current task: None";
+        const saved = (this.liveSnapshot?.task_id || null) === this.currentTaskId && this.liveSnapshot?.task_title;
+        if (label) label.textContent = "Current task: " + (match?.title || saved || (match ? "(task)" : "None"));
     }
 
     renderTaskMarkdown(task, taskElement) {

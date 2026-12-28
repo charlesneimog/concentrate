@@ -1,5 +1,6 @@
 #include "attached_tools.hpp"
 #include "concentrate.hpp"
+#include "http.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -97,19 +98,51 @@ bool Concentrate::InitServer() {
     };
     asset("/", "index.html", "text/html");
     asset("/favicon.svg", "favicon.svg", "image/svg+xml");
+    asset("/searxng.png", "searxng.png", "image/png");
     asset("/style.css", "style.css", "text/css");
     asset("/app.js", "app.js", "application/javascript");
     asset("/markdown.js", "markdown.js", "application/javascript");
     asset("/main.js", "main.js", "application/javascript");
-    for (const auto *dir : {"api", "core", "modules", "utils", "views"}) {
+    asset("/render/katex.min.css", "render/katex.min.css", "text/css");
+    for (const auto *dir : {"api", "core", "modules", "utils", "views", "render", "render/fonts"}) {
         std::error_code error;
         for (const auto &entry : std::filesystem::directory_iterator(m_Root / dir, error)) {
-            if (entry.is_regular_file() && entry.path().extension() == ".js") {
-                const auto path = entry.path().lexically_relative(m_Root);
+            if (!entry.is_regular_file()) continue;
+            const auto path = entry.path().lexically_relative(m_Root);
+            if (path.extension() == ".js")
                 asset("/" + path.string(), path, "application/javascript");
-            }
+            else if (path.extension() == ".woff2")
+                asset("/" + path.string(), path, "font/woff2");
         }
     }
+
+    m_Server.Get("/api/v1/favicon", [](const httplib::Request &req, httplib::Response &res) {
+        if (req.get_header_value("X-Concentrate-Icon") != "1") {
+            res.status = 403;
+            return;
+        }
+        res.set_header("Cross-Origin-Resource-Policy", "same-origin");
+        res.set_header("Content-Security-Policy", "default-src 'none'; sandbox");
+        try {
+            auto icon = Http::Favicon(req.get_param_value("host"));
+            // Never serve HTML or active SVG as same-origin content.
+            const char *type = nullptr;
+            if (icon.starts_with(std::string_view("\0\0\1\0", 4))) type = "image/x-icon";
+            else if (icon.starts_with("\x89PNG\r\n\x1a\n")) type = "image/png";
+            else if (icon.starts_with("GIF89a") || icon.starts_with("GIF87a")) type = "image/gif";
+            else if (icon.starts_with("RIFF") && icon.size() >= 12 && icon.compare(8, 4, "WEBP") == 0)
+                type = "image/webp";
+            if (type) {
+                res.set_header("Cache-Control", "private, max-age=604800");
+                res.set_content(std::move(icon), type);
+                return;
+            }
+        } catch (const std::exception &) {
+            // Icon availability never affects a research request.
+        }
+        res.set_header("Cache-Control", "private, max-age=600");
+        res.status = 204;
+    });
 
     m_Server.Post(R"(/api/v1/ai/([a-z_]+))", Api([this](const httplib::Request &req, auto &res) {
         res.set_header("Cache-Control", "no-store");

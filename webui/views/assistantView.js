@@ -1,7 +1,9 @@
 import { assistantRequest as request } from "../api/client.js";
 import { escapeHtml } from "../utils/helpers.js";
 
-import { icon, setupChat, closeDrawer } from "./arcChat.js";
+import { icon, setupChat } from "./arcChat.js";
+import { sourceList, thinking } from "./chatActivity.js";
+import { renderReply } from "./chatMarkdown.js";
 
 const sections = ["Tools", "Agents", "Schedules", "AI Evaluations",
     "Focus Rules", "Model Settings", "AI Permissions"];
@@ -20,6 +22,11 @@ const visibilityTitles = new Map([
 function scheduleTitle(name, schedule) {
     if (schedule && !("visibility" in schedule)) return name;
     return visibilityTitles.get(name) ?? name;
+}
+
+function toolTitle(name) {
+    return String(name || "Tool").replace(/^concentrate_get_/, "").replaceAll("_", " ")
+        .replace(/^./, letter => letter.toUpperCase());
 }
 
 function button(parent, title, action) {
@@ -123,54 +130,19 @@ function copy(parent, text, label = "Copy") {
     return node;
 }
 
-// Keep untrusted Markdown local. Links require a click and images never load.
-const markdown = window.markdownit?.({ html: false, linkify: true });
-if (markdown) {
-    markdown.validateLink = (url) => /^https?:\/\//i.test(url);
-    markdown.renderer.rules.image = (tokens, i) => markdown.utils.escapeHtml(tokens[i].content);
-}
-
-function renderReply(node, text) {
-    if (!markdown) {
-        node.textContent = text;
-        return;
-    }
-    const template = document.createElement("template");
-    template.innerHTML = markdown.render(text);
-    const draft = template.content;
-    for (const link of draft.querySelectorAll("a")) {
-        link.target = "_blank";
-        link.rel = "noopener noreferrer";
-    }
-    for (const code of draft.querySelectorAll("pre > code")) {
-        const pre = code.parentNode;
-        pre.prepend(copy(pre, code.textContent, "Copy code"));
-    }
-    // A later delimiter can change an earlier block. Keep unchanged blocks in place.
-    let current = node.firstChild;
-    while (current && current.isEqualNode(draft.firstChild)) {
-        current = current.nextSibling;
-        draft.firstChild.remove();
-    }
-    while (current) {
-        const next = current.nextSibling;
-        current.remove();
-        current = next;
-    }
-    node.append(draft);
-}
-
 export class AssistantView {
     constructor(setView) {
         this.root = document.getElementById("view-assistant");
         setupChat();
+        element("input").addEventListener("input", () => this.updateFocus());
         this.tools = true;
-        this.chatTitle = "New chat";
+        this.chatTitle = "AI Chat";
         element("settings").onclick = () => run(() => this.open("Model Settings"));
         element("tools").onclick = () => {
             this.tools = !this.tools;
             if (this.id) sessionStorage.setItem("concentrate.tools." + this.id, this.tools ? "on" : "off");
             this.updateResearch();
+            run(() => this.refreshStatus());
         };
         element("search").oninput = () => {
             clearTimeout(this.searchTimer);
@@ -184,7 +156,8 @@ export class AssistantView {
         this.expand = () => setView("assistant");
         element("expand").onclick = this.expand;
         element("back").onclick = () => this.showChat();
-        element("history").onclick = () => run(() => this.open("Chat History"));
+        element("choose").onclick = () => setView("tasks");
+        element("toggle").onclick = element("history").onclick = () => run(() => this.open("Chat History"));
         for (const menu of [element("manage"), element("options")]) {
             document.addEventListener("click", (event) => {
                 if (!menu.contains(event.target)) menu.open = false;
@@ -210,7 +183,10 @@ export class AssistantView {
             if (!this.id) await this.messages();
             await this.refreshStatus();
         });
-        element("agent").onchange = () => this.updateResearch();
+        element("agent").onchange = () => {
+            this.updateResearch();
+            run(() => this.refreshStatus());
+        };
         element("quick").onclick = element("new").onclick = () => run(() => this.conversation(null));
         element("power").onclick = () => run(async () => {
             element("power").disabled = true;
@@ -245,7 +221,6 @@ export class AssistantView {
     // The dashboard and expanded assistant share the same composer and live stream.
     setView(view) {
         this.view = view;
-        closeDrawer();
         document.body.classList.toggle("arc-chat", view === "assistant");
         const docked = view === "tasks" && !this.desktop.matches;
         const visible = view === "assistant" || docked;
@@ -268,13 +243,20 @@ export class AssistantView {
     }
 
     async refreshStatus() {
-        const status = this.status = await request("status");
+        const agent = this.agent || element("agent").value || "general";
+        const focus = this.section === "AI Chat" && this.tools &&
+            this.config?.agents[agent]?.tools.includes("activity");
+        const status = this.status = await request("status", { focus: !!focus });
+        this.updateFocus();
         const next = Object.values(status.schedules).filter((item) => item.next).sort((a, b) => a.next - b.next)[0];
         const nextTime = next && new Date(next.next * 1000).toLocaleString(undefined, {
             weekday: "short", hour: "numeric", minute: "2-digit",
         });
         const nextLabel = next?.name === "focus_check" ? "focus check" : scheduleTitle(next?.name, next);
-        element("status").textContent = status.loaded && status.status === "Idle" ? "Model loaded" : status.status;
+        const review = status.status.match(/^Evaluating (.+)$/)?.[1];
+        element("status").textContent = review ? (review === "focus_check" ? "Checking focus" :
+            scheduleTitle(review, status.schedules[review]).replaceAll("_", " ")) :
+            status.status === "Idle" ? (status.loaded ? "Model loaded" : "Model off") : status.status;
         element("status").dataset.loaded = status.loaded;
         element("status").title = [status.status, status.loaded ? "Model loaded" : "",
             status.paused ? "Automation paused" : !this.selectedModel ? "No model selected" :
@@ -308,7 +290,6 @@ export class AssistantView {
     }
 
     async open(section, offset = 0) {
-        closeDrawer();
         this.section = section;
         element("manage").open = element("options").open = false;
         element("title").textContent = section === "AI Chat" ? this.chatTitle : section;
@@ -362,6 +343,46 @@ export class AssistantView {
         element("tools").querySelector("span").textContent = this.tools ? "Tools on" : "Tools off";
         element("scopes").textContent = this.tools ? "Agent permissions · " + (scopes.join(", ") || "None") : "Tools disabled for this chat.";
         element("options").querySelector("summary").title = "Chat options · " + element("agent").value;
+        this.updateFocus();
+    }
+
+    updateFocus() {
+        const scopes = this.config?.agents[element("agent").value]?.tools || [];
+        const research = this.tools && (scopes.includes("research") || this.publicTurn ||
+            /^\/web(?: |$)/.test(element("input").value.trim()));
+        const allowed = this.tools && scopes.includes("activity") && !research;
+        const focus = this.status?.focus || {};
+        const available = allowed && "selected_task" in focus;
+        const task = available && focus.selected_task;
+        const state = {
+            no_window: "No focused window", ipc_unavailable: "Window tracking unavailable",
+            inactive: "Inactive", break: "Pomodoro break", locked: "Screen locked",
+            suspended: "Suspended", disabled: "Monitoring off", privacy_pause: "Privacy pause",
+        }[focus.status];
+        element("task-label").hidden = !task;
+        element("task").textContent = task || (research ? "Public research" : "Stay on task");
+        element("purpose").textContent = research ? "Keep the public question free of private details." :
+            task ? "I’ll compare your activity with this task and help you take the next step." :
+            available ? "Choose a task or tell me what you want to finish." :
+            "Tell me what you want to finish. I’ll help you stay on track.";
+        element("choose").hidden = !available || !!task;
+        element("ideas").hidden = !available;
+        const rows = focus.last_30_minutes_by_category || [];
+        const duration = (field, label) => {
+            const seconds = rows.reduce((n, row) => n + row[field], 0);
+            if (!seconds) return "";
+            const minutes = Math.floor(seconds / 60);
+            return [minutes && minutes + "m", seconds % 60 && seconds % 60 + "s", label].filter(Boolean).join(" ");
+        };
+        const totals = [duration("focused_s", "focused"), duration("unfocused_s", "unfocused"),
+            duration("unknown_s", "unclassified")].filter(Boolean).join(" · ");
+        const evidence = element("evidence");
+        evidence.textContent = research ? "Public lookup · No activity attached" :
+            !allowed ? "No activity attached" :
+            !available ? (state || "Monitoring unavailable") + " · No activity attached" :
+            [this.id && task, "Local activity · Last 30 min", totals || "No records", !totals && state].filter(Boolean).join(" · ");
+        evidence.title = available ? [state, "Times cover all tasks. Only the local model receives this summary."].filter(Boolean).join(" · ") : "";
+        element("input").placeholder = research ? "Ask a public question…" : "Ask about your current task…";
     }
 
     get selectedModel() {
@@ -385,13 +406,14 @@ export class AssistantView {
     async conversation(row) {
         if (this.busy) throw new Error("Stop generation before switching conversations.");
         this.id = row?.id;
-        this.chatTitle = row?.title || "New chat";
+        this.chatTitle = row?.title || "AI Chat";
         this.tools = !this.id || sessionStorage.getItem("concentrate.tools." + this.id) !== "off";
         element("search").value = "";
         this.chatModel = row?.model;
         this.agent = row?.agent.name || "general";
         element("system").value = row?.agent.system || "";
         element("input").value = element("lookup").value = "";
+        element("input").style.height = "";
         this.thread.replaceChildren();
         await this.open("AI Chat");
     }
@@ -399,20 +421,23 @@ export class AssistantView {
     message(row) {
         const node = document.createElement("article");
         const user = row.role === "user";
+        const agent = row.metadata?.agent?.name;
         node.className = "ai-message" + (user ? " ai-user" : "");
-        node.innerHTML = `<header><strong>${user ? "You" : escape(row.metadata?.agent?.name || "Concentrate")}</strong>
+        node.innerHTML = `<header><strong>${user ? "You" : agent && agent !== "general" ? escape(agent) : "Concentrate"}</strong>
             <small>${row.created_at ? date(row.created_at) : ""}</small></header>
             <div class="ai-markdown"></div>`;
         const header = node.firstElementChild;
         const body = node.lastElementChild;
         this.thread.append(node);
-        if (user) {
+        if (user && !/[`$]|\\[([]/.test(row.content)) {
             body.classList.add("whitespace-pre-wrap");
             body.textContent = row.content;
-        } else renderReply(body, row.content);
+        } else renderReply(body, row.content, copy);
         if (row.content) copy(header, row.content);
+        const addSources = row.tools?.length && sourceList(body);
         for (const tool of row.tools || []) {
-            node.insertAdjacentHTML("beforeend", `<details><summary>${escape(tool.tool)} · ${escape(tool.state)}</summary>
+            addSources(tool);
+            node.insertAdjacentHTML("beforeend", `<details><summary title="${escape(tool.tool)}">${escape(toolTitle(tool.tool))} · ${escape(tool.state)}</summary>
                 <pre>${pretty(tool.arguments)}\n${pretty(tool.result)}</pre></details>`);
         }
         if (row.metadata?.error && !user) node.insertAdjacentHTML("beforeend", `<p class="text-red-500">${escape(row.metadata.error)}</p>`);
@@ -478,17 +503,20 @@ export class AssistantView {
             if (!body.lookup) throw new Error("Enter a public lookup first.");
         }
         this.busy = true;
+        this.publicTurn = /^\/web(?: |$)/.test(prompt);
+        this.updateFocus();
         element("send").innerHTML = icon("stop");
         element("send").setAttribute("aria-label", "Stop generation");
         element("quick").disabled = element("tools").disabled = element("agent").disabled = true;
         element("new").disabled = true;
         element("model").disabled = true;
-        let frame = null;
+        let frame = null, progress;
         try {
             if (!this.id) {
                 this.id = (await request("new", { title: [...prompt].slice(0, 48).join(""), agent, model })).id;
                 this.thread.replaceChildren();
                 element("chat").classList.remove("arc-empty");
+                this.updateFocus();
                 this.chatTitle = [...prompt].slice(0, 48).join("");
                 element("title").textContent = this.chatTitle;
                 sessionStorage.setItem("concentrate.tools." + this.id, this.tools ? "on" : "off");
@@ -498,9 +526,7 @@ export class AssistantView {
             this.thread.querySelector(".ai-regenerate")?.remove();
             this.message({ role: "user", content: prompt });
             const output = this.message({ role: "assistant", content: "" });
-            const activity = document.createElement("small");
-            output.before(activity);
-            activity.textContent = "Preparing…";
+            progress = thinking(output, this.config.model.provider);
             this.thread.scrollTop = this.thread.scrollHeight;
             const response = await request("chat", { ...body, id: this.id });
             element("input").value = element("lookup").value = "";
@@ -510,7 +536,7 @@ export class AssistantView {
             const paint = () => {
                 frame = null;
                 const follow = this.nearBottom();
-                renderReply(output, reply);
+                renderReply(output, reply, copy);
                 if (follow) this.thread.scrollTop = this.thread.scrollHeight;
             };
             while (true) {
@@ -523,11 +549,12 @@ export class AssistantView {
                     const event = JSON.parse(line);
                     if (event.error) throw new Error(event.error);
                     if (event.activity) {
-                        const tool = event.activity;
-                        activity.textContent = tool.warning || `${tool.tool} · ${tool.error || tool.state}`;
+                        const follow = this.nearBottom();
+                        progress.update(event.activity);
+                        if (follow) this.thread.scrollTop = this.thread.scrollHeight;
                     }
                     if (event.delta) {
-                        activity.textContent = "";
+                        if (!reply) progress.finish();
                         reply += event.delta;
                         if (frame === null) frame = requestAnimationFrame(paint);
                     }
@@ -536,8 +563,10 @@ export class AssistantView {
             }
             if (!done) throw new Error("Response interrupted.");
         } finally {
+            progress?.finish();
             if (frame !== null) cancelAnimationFrame(frame);
             this.busy = false;
+            this.publicTurn = false;
             element("send").innerHTML = icon("send");
             element("send").setAttribute("aria-label", "Send message");
             element("quick").disabled = element("tools").disabled = element("agent").disabled = false;
@@ -604,7 +633,7 @@ export class AssistantView {
                 await request("delete", { id: row.id });
                 if (this.id === row.id) {
                     this.id = null;
-                    this.chatTitle = "New chat";
+                    this.chatTitle = "AI Chat";
                     this.tools = true;
                     this.chatModel = null;
                     this.thread.replaceChildren();

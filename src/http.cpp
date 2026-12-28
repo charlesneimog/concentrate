@@ -59,8 +59,9 @@ std::string PublicIp(const std::string &host) {
 
 // ─────────────────────────────────────
 std::string Request(std::string url, const UrlCheck &check = {}, std::string *finalUrl = nullptr,
-                    bool follow = false, const std::string &braveKey = {}) {
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(25);
+                    bool follow = false, const std::string &braveKey = {}, bool icon = false) {
+    const auto limit = icon ? 128 * 1024 : maxBytes;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(icon ? 4 : 25);
     for (int hop = 0; hop <= 5; ++hop) {
         const auto parts = Parse(url);
         if (check) {
@@ -83,7 +84,7 @@ std::string Request(std::string url, const UrlCheck &check = {}, std::string *fi
         client.set_read_timeout(15);
         client.set_write_timeout(15);
         client.set_max_timeout(remaining);
-        client.set_payload_max_length(maxBytes);
+        client.set_payload_max_length(limit);
         client.set_follow_location(false);
         client.enable_server_certificate_verification(true);
         client.enable_server_hostname_verification(true);
@@ -101,7 +102,7 @@ std::string Request(std::string url, const UrlCheck &check = {}, std::string *fi
         }
         std::string result;
         req.content_receiver = [&](const char *data, size_t size, size_t, size_t) {
-            if (size > maxBytes - result.size()) {
+            if (size > limit - result.size()) {
                 return false;
             }
             result.append(data, size);
@@ -168,6 +169,19 @@ std::string Http::Host(const std::string &url) {
 std::string Http::Page(std::string &url, const UrlCheck &check) {
     return Request(url, check, &url, true);
 }
+// Public DNS, pinned IP and TLS verification as for research. No arbitrary
+// paths, ports, redirects, provider tokens, cookies or page referrers.
+std::string Http::Favicon(const std::string &host) {
+    const auto dot = host.rfind('.');
+    if (host.size() > 253 || dot == host.npos || dot == 0 || dot + 2 >= host.size() ||
+        host.front() == '.' || host.contains("..") ||
+        host.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789.-") != host.npos ||
+        host.find_first_not_of("abcdefghijklmnopqrstuvwxyz", dot + 1) != host.npos ||
+        host.ends_with(".local") || host.ends_with(".localhost") || host.ends_with(".internal"))
+        throw std::invalid_argument("Expected a public website hostname");
+    return Request("https://" + host + "/favicon.ico", {}, nullptr, false, {}, true);
+}
+
 std::string Http::GetOnce(const std::string &url) {
     return Request(url);
 }

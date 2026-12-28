@@ -293,7 +293,8 @@ void Assistant::Visibility(const Json &schedule, const Json &config) {
         } else {
             Json context = {{"local_day", day}, {"until_local", planning ? "now" : schedule.at("at")},
                             {"objectives", config["permissions"]["objectives"]},
-                            {"activity", m_Db.Activity(start, end, 20)}};
+                            {"activity", m_Db.Activity(start, end, 20)},
+                            {"selected_task_now", Current().value("task", "")}};
             if (!plan.is_null() && plan["to"] <= end) {
                 context["planned_tasks"] = plan.at("tasks");
             }
@@ -329,7 +330,9 @@ void Assistant::Visibility(const Json &schedule, const Json &config) {
             }
             const auto instructions = agent.at("prompt").get<std::string>() + "\n" +
                 schedule.at("objective").get<std::string>() +
-                " Compare intended and observed work, alignment, confirmed progress, uncertainties and one next action. Never infer completion from usage." +
+                " Compare intended and observed work, alignment, confirmed progress, uncertainties and one next action. "
+                "Keep the user on their current task. Favor a relevant next step over unrelated brainstorming. "
+                "The current selection does not establish what was selected earlier. Never infer completion from usage." +
                 (planning ?
                     " Give one to three concrete tasks achievable today to improve professional "
                     "visibility. Prefer work already underway: prepare a usable demo, improve a "
@@ -557,9 +560,11 @@ void Assistant::Evaluate(const Job &job, const Json &config) {
             "unscheduled activity as distraction by default. Compare the current time, scheduled "
             "events, selected task, open tasks, confirmed outcomes, desktop history and objectives. "
             "Account for meetings, breaks, offline work, schedule changes, missing data and unexpected responsibilities.";
-        if (name == "focus_check")
-            instructions += " In summary, briefly describe work on the selected task during the last "
-                            "two hours, including observed progress and any blockers.";
+        if (focus)
+            instructions += " Help the user stay on the selected task. Compare recorded activities "
+                            "with that task over this interval. Describe observed progress or blockers "
+                            "briefly. If there is sustained drift, gently redirect to one concrete "
+                            "next step on that task. Avoid unrelated brainstorming or new projects.";
         auto schema = EvaluationSchema();
         if (planning) {
             instructions +=
