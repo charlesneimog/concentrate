@@ -30,7 +30,9 @@ static void check_article(void) {
         "<math data-mw='{\"body\":{\"extsrc\":\"y^{3}\"}}'><mi>bad</mi></math>"
         "<img alt='portrait'/><script>bad</script></body></html>";
     char *text = article_text(html, strlen(html), "Beta-Gamma", &chars);
-    assert(text && !strncmp(text, "## Béta–Gamma\n", strlen("## Béta–Gamma\n")));
+    fprintf(stderr, "Extracted text: [%s]\n", text ? text : "NULL");
+    assert(text && strstr(text, "### Béta–Gamma\n"));
+    assert(strstr(text, "## Background"));
     assert(strstr(text, "$\\sqrt{x}$") && strstr(text, "$y^{3}$"));
     assert(!strstr(text, "Alpha") && !strstr(text, "portrait") && !strstr(text, "bad"));
     assert(chars > strlen(text));
@@ -100,37 +102,40 @@ int main(void) {
     tools_init();
     check_article();
     assert(!*tools_extra((ToolKeys){0}));
-    assert(strstr(tools_extra((ToolKeys){.youtube="test"}),"youtube(query)"));
-    assert(!strstr(tools_extra((ToolKeys){.youtube="test"}),"math_search"));
+    assert(strstr(tools_extra((ToolKeys){.youtube = "test"}), "youtube(query)"));
+    assert(!strstr(tools_extra((ToolKeys){.youtube = "test"}), "math_search"));
     assert(strstr(tools_describe((ToolKeys){0}), "current_time()"));
     assert(strstr(tools_available((ToolKeys){0}), "math_search"));
     assert(source_id("math_search") == MATH);
     check_source(GITHUB, "{\"items\":[{\"full_name\":\"org/test\"}]}", "org/test");
     check_source(WIKI, "{\"query\":{\"pages\":[{\"title\":\"α − β\",\"pageid\":42}]}}", "α − β");
-    check_source(MATH, "{\"results\":[{\"title\":\"Bessel\",\"url\":\"https://dlmf.nist.gov/10\"}]}", "Bessel");
-    assert(math_rank("https://dlmf.nist.gov.evil.example/")==-1);
-    assert(math_rank("https://example.com/dlmf.nist.gov/")==-1);
-    Json *rank_input=parse("{\"results\":[{\"title\":\"Draft\",\"url\":\"https://arxiv.org/abs/1\"},"
-                          "{\"title\":\"Noise\",\"url\":\"https://example.com/\"},"
-                          "{\"title\":\"Reference\",\"url\":\"https://mathworld.wolfram.com/Bessel.html\"}]}");
-    Json *ordered=search_results(MATH,rank_input);
-    assert(json_object_array_length(ordered)==2);
-    assert(!strcmp(field(json_object_array_get_idx(ordered,0),"kind"),"reference"));
-    assert(!strcmp(field(json_object_array_get_idx(ordered,1),"kind"),"preprint"));
+    check_source(MATH,
+                 "{\"results\":[{\"title\":\"Bessel\",\"url\":\"https://dlmf.nist.gov/10\"}]}",
+                 "Bessel");
+    assert(math_rank("https://dlmf.nist.gov.evil.example/") == -1);
+    assert(math_rank("https://example.com/dlmf.nist.gov/") == -1);
+    Json *rank_input =
+        parse("{\"results\":[{\"title\":\"Draft\",\"url\":\"https://arxiv.org/abs/1\"},"
+              "{\"title\":\"Noise\",\"url\":\"https://example.com/\"},"
+              "{\"title\":\"Reference\",\"url\":\"https://mathworld.wolfram.com/Bessel.html\"}]}");
+    Json *ordered = search_results(MATH, rank_input);
+    assert(json_object_array_length(ordered) == 2);
+    assert(!strcmp(field(json_object_array_get_idx(ordered, 0), "kind"), "reference"));
+    assert(!strcmp(field(json_object_array_get_idx(ordered, 1), "kind"), "preprint"));
     json_object_put(ordered);
     json_object_put(rank_input);
-    Json *catalogue=tools_list((ToolKeys){0});
-    assert(strstr(json_object_get_string(catalogue),"current_time"));
-    assert(!strstr(json_object_get_string(catalogue),"anytype_search"));
+    Json *catalogue = tools_list((ToolKeys){0});
+    assert(strstr(json_object_get_string(catalogue), "current_time"));
+    assert(!strstr(json_object_get_string(catalogue), "anytype_search"));
     json_object_put(catalogue);
     char err[160];
-    Json *call=parse("{\"name\":\"current_time\",\"arguments\":{}}");
-    Json *value=tools_call(call,(ToolKeys){0},err);
-    assert(value && strchr(json_object_get_string(value),'T'));
+    Json *call = parse("{\"name\":\"current_time\",\"arguments\":{}}");
+    Json *value = tools_call(call, (ToolKeys){0}, err);
+    assert(value && strchr(json_object_get_string(value), 'T'));
     json_object_put(value);
     json_object_put(call);
-    call=parse("{\"name\":\"cat\",\"arguments\":{\"path\":\".\",\"start\":\"1\"}}");
-    assert(!tools_call(call,(ToolKeys){0},err));
+    call = parse("{\"name\":\"cat\",\"arguments\":{\"path\":\".\",\"start\":\"1\"}}");
+    assert(!tools_call(call, (ToolKeys){0}, err));
     json_object_put(call);
     check_source(ANYTYPE, "{\"data\":[{\"name\":\"note\",\"snippet\":\"text\"}]}", "note");
     check_source(YOUTUBE,

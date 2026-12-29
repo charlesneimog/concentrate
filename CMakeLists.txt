@@ -44,8 +44,36 @@ set(markdown_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/vendor/markdown-it")
 set(MARKDOWN_JS "${markdown_SOURCE_DIR}/markdown-it.umd.min.js")
 include(CTest)
 add_subdirectory(src/tools)
+include(ExternalProject)
 option(CONCENTRATE_QWEN_FAST "Build the local Qwen worker" ON)
+
 if(CONCENTRATE_QWEN_FAST)
+    set(CONCENTRATE_MODEL_DIR "${CMAKE_BINARY_DIR}/models" CACHE PATH "Local model directory")
+    set(CONCENTRATE_MODEL_URL "" CACHE STRING "GGUF model download URL")
+    set(CONCENTRATE_MODEL_NAME "model.gguf" CACHE STRING "GGUF model filename")
+    set(CONCENTRATE_MODEL_SHA256 "" CACHE STRING "Optional SHA256 checksum")
+
+    if(CONCENTRATE_MODEL_URL)
+        set(model_hash_args)
+        if(CONCENTRATE_MODEL_SHA256)
+            list(APPEND model_hash_args URL_HASH "SHA256=${CONCENTRATE_MODEL_SHA256}")
+        endif()
+        ExternalProject_Add(
+            concentrate-model
+            URL "${CONCENTRATE_MODEL_URL}"
+            ${model_hash_args}
+            DOWNLOAD_DIR "${CONCENTRATE_MODEL_DIR}"
+            DOWNLOAD_NAME "${CONCENTRATE_MODEL_NAME}"
+            DOWNLOAD_NO_EXTRACT TRUE
+            TLS_VERIFY TRUE
+            UPDATE_COMMAND ""
+            PATCH_COMMAND ""
+            CONFIGURE_COMMAND ""
+            BUILD_COMMAND ""
+            INSTALL_COMMAND ""
+            LOG_DOWNLOAD TRUE)
+    endif()
+
     add_subdirectory(src/worker/engine)
     add_subdirectory(src/worker)
 endif()
@@ -179,7 +207,13 @@ target_compile_definitions(concentrate PRIVATE CONCENTRATE_VERSION="v${PROJECT_V
 if(TARGET concentrate-qwen)
     add_dependencies(concentrate concentrate-qwen)
     target_compile_definitions(concentrate_core PRIVATE CONCENTRATE_QWEN_FAST)
-    if(EXISTS "${QWEN_UPSTREAM}/src/minicpm.h")
+    if(TARGET concentrate-model)
+        add_dependencies(concentrate-qwen concentrate-model)
+        target_compile_definitions(
+            concentrate_core PRIVATE
+            CONCENTRATE_MODEL_PATH="${CONCENTRATE_MODEL_DIR}/${CONCENTRATE_MODEL_NAME}")
+    endif()
+    if(EXISTS "${PROJECT_SOURCE_DIR}/src/qwen-fast/src/minicpm.h")
         target_compile_definitions(concentrate_core PRIVATE CONCENTRATE_MINICPM5)
     endif()
 endif()

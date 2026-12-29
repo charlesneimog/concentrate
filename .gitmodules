@@ -1,3 +1,0 @@
-[submodule "src/qwen-fast"]
-	path = src/qwen-fast
-	url = https://github.com/charlesneimog/ai-intel-arc.git
