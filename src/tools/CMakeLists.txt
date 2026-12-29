@@ -4,19 +4,27 @@ find_package(OpenMP REQUIRED COMPONENTS C)
 pkg_check_modules(JSONC REQUIRED IMPORTED_TARGET json-c)
 pkg_check_modules(UTF8PROC REQUIRED IMPORTED_TARGET libutf8proc)
 
-set(arc "${PROJECT_SOURCE_DIR}/src/qwen-fast/src")
+set(arc "${QWEN_UPSTREAM}/src")
 if(NOT EXISTS "${arc}/tools/registry.h")
-    message(FATAL_ERROR "Initialize qwen-intel-arc with git submodule update --init --recursive. Tools also work without the GPU worker.")
+    message(FATAL_ERROR "qwen-fast tools not found at ${arc}")
+endif()
+
+if(NOT EXISTS "${arc}/tools/registry.h")
+    message(
+        FATAL_ERROR
+            "qwen-fast source not found. Check FetchContent configuration."
+    )
 endif()
 include(../worker/engine/prepare.cmake)
 set(host "${CMAKE_CURRENT_BINARY_DIR}/host")
-qwen_prepare("${arc}/tools" "${host}" "${CMAKE_CURRENT_SOURCE_DIR}/host.patch"
-    tools.c mcp.c registry.h)
+qwen_prepare("${arc}/tools" "${host}" "${CMAKE_CURRENT_SOURCE_DIR}/host.patch" tools.c mcp.c registry.h)
 configure_file("${arc}/tools/tools.h" "${CMAKE_CURRENT_BINARY_DIR}/qwen/tools.h" COPYONLY)
 add_library(tool_support STATIC "${arc}/tools/article.c" "${arc}/tools/filesystem.c" "${arc}/server/events.c")
-target_link_libraries(tool_support PUBLIC CURL::libcurl LibXml2::LibXml2 PkgConfig::JSONC
-    PkgConfig::UTF8PROC OpenMP::OpenMP_C ${CMAKE_DL_LIBS})
-target_include_directories(tool_support PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_CURRENT_BINARY_DIR}"
+target_link_libraries(tool_support PUBLIC CURL::libcurl LibXml2::LibXml2 PkgConfig::JSONC PkgConfig::UTF8PROC
+                                          OpenMP::OpenMP_C ${CMAKE_DL_LIBS})
+target_include_directories(
+    tool_support
+    PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_CURRENT_BINARY_DIR}"
     PRIVATE "${arc}/tools" "${arc}/server")
 set(sources "${host}/tools.c" "${host}/mcp.c")
 add_library(concentrate_tools STATIC ${sources} tools.h loader.h)
@@ -39,8 +47,11 @@ foreach(source IN LISTS ARC_PLUGINS PLUGINS)
     endif()
     target_include_directories(ct_${name} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_CURRENT_BINARY_DIR}")
     target_link_libraries(ct_${name} PRIVATE PkgConfig::JSONC)
-    set_target_properties(ct_${name} PROPERTIES PREFIX "" OUTPUT_NAME "${name}"
-        LIBRARY_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}/tools")
+    set_target_properties(
+        ct_${name}
+        PROPERTIES PREFIX ""
+                   OUTPUT_NAME "${name}"
+                   LIBRARY_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}/tools")
     add_dependencies(concentrate_tools ct_${name})
     add_dependencies(concentrate-tools ct_${name})
     install(TARGETS ct_${name} LIBRARY DESTINATION lib/concentrate/tools)
@@ -50,13 +61,14 @@ install(FILES "${arc}/tools/tools.h" DESTINATION include/concentrate/qwen)
 if(BUILD_TESTING)
     add_executable(concentrate-tool-tests test_tools.c)
     target_link_libraries(concentrate-tool-tests PRIVATE tool_support)
-    target_include_directories(concentrate-tool-tests PRIVATE "${host}" "${CMAKE_CURRENT_SOURCE_DIR}" "${arc}/tools" "${arc}/server")
+    target_include_directories(concentrate-tool-tests PRIVATE "${host}" "${CMAKE_CURRENT_SOURCE_DIR}" "${arc}/tools"
+                                                              "${arc}/server")
     target_compile_options(concentrate-tool-tests PRIVATE -UNDEBUG)
     add_dependencies(concentrate-tool-tests concentrate_tools)
     add_test(NAME concentrate-tools COMMAND concentrate-tool-tests)
     find_program(JQ_CLIENT jq)
     if(JQ_CLIENT AND TARGET ct_time)
-        add_test(NAME concentrate-native-plugins COMMAND bash
-            "${PROJECT_SOURCE_DIR}/tests/native_tools.sh" $<TARGET_FILE:concentrate-tools> $<TARGET_FILE:ct_time>)
+        add_test(NAME concentrate-native-plugins COMMAND bash "${PROJECT_SOURCE_DIR}/tests/native_tools.sh"
+                                                         $<TARGET_FILE:concentrate-tools> $<TARGET_FILE:ct_time>)
     endif()
 endif()

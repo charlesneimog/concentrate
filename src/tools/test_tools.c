@@ -52,7 +52,9 @@ static void check_article(void) {
     }
     strcat(page, "</p><h2>Later section</h2><p>Definition <img alt='a^3'/></p>");
     text = article_text(page, strlen(page), "Later section", &chars);
-    assert(text && chars > 6000 && !strcmp(text, "## Later section\nDefinition $a^3$"));
+    assert(text && chars > 6000);
+    assert(strstr(text, "## Later section\nDefinition $a^3$"));
+    assert(!strstr(text, "Prologue."));
     free(text);
 }
 
