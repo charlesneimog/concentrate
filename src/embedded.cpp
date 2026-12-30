@@ -35,6 +35,7 @@ std::string structured(std::string text) {
 class Worker {
     pid_t pid = 0;
     int fd = -1;
+    int preparing = 0; // status frames still to come
     std::atomic<bool> &cancel;
 
     void closeWorker() noexcept {
@@ -87,7 +88,21 @@ class Worker {
         return n;
     }
 
+    // Evaluate prompts that the next request will start with, while the user reads
+    // the answer. Does not wait: the next request first collects the status.
+    void prepare(const Json &prompts) noexcept {
+        try {
+            auto request = Json{{"prepare", prompts}}.dump() + "\n";
+            transfer(request.data(), request.size(), true);
+            ++preparing;
+        } catch (...) {
+            // The answer is complete. A broken worker fails the next request.
+        }
+    }
+
     std::string generate(const Json &messages, int limit, const Output &output, bool routing = false) {
+        for (; preparing; --preparing)
+            frame();
         auto request = Json{{"messages", messages}, {"limit", limit}, {"routing", routing},
                             {"progress", bool(output.activity)}}.dump() + "\n";
         transfer(request.data(), request.size(), true);
@@ -181,6 +196,15 @@ class Worker {
                                            "schema. No Markdown or extra fields.\n" +
                                                schema}});
         }
+        Json next; // the start of the next prompt, see Session::prepare
+        for (size_t i = 0; i < prompt.size(); ++i) {
+            if (prompt[i].contains("stored")) {
+                next = Json(prompt.begin(), prompt.begin() + i);
+                next.push_back({{"role", "user"}, {"content", prompt[i].at("stored")}});
+                prompt[i].erase("stored");
+            }
+        }
+        std::string catalog;
         size_t calls = 0;
         for (auto &m : prompt) {
             if (m.contains("tool_calls")) {
@@ -196,7 +220,7 @@ class Worker {
             }
         }
         if (schema.empty() && !tools.empty() && calls < 6) {
-            std::string catalog =
+            catalog =
                 "You select tools. Do not answer the user. Return [] for self-contained questions, "
                 "editing, or a simple next step on a task already in context. "
                 "Otherwise return only [{\"name\":\"tool_name\",\"arguments\":{}}] with the "
@@ -262,6 +286,15 @@ class Worker {
         }
         auto answer = generate(prompt, 2048, out);
         if (!schema.empty()) answer = structured(std::move(answer));
+        if (!next.is_null() && !answer.empty()) {
+            next.push_back({{"role", "assistant"}, {"content", answer}});
+            auto prompts = Json::array({{{"messages", next}, {"routing", false}}});
+            if (!catalog.empty()) {
+                next[0]["content"] = catalog;
+                prompts.push_back({{"messages", next}, {"routing", true}});
+            }
+            prepare(prompts);
+        }
         return {{"role", "assistant"}, {"content", answer}};
     }
 };

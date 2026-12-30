@@ -46,17 +46,16 @@ Concentrate is a Linux background service that estimates behavioral states from 
 ## Build
 
 ```sh
-git submodule update --init --recursive
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build --parallel 3
 cmake --install build
 ```
 
-The default build uses the [qwen-intel-arc submodule](https://github.com/charlesneimog/qwen-intel-arc)
-in `src/qwen-fast`. The [C library adapter](src/worker/engine/) embeds its
+CMake downloads the `main` branch of [ai-intel-arc](https://github.com/charlesneimog/ai-intel-arc)
+when it configures. Run it again to update the engine. The [C library adapter](src/worker/engine/) embeds its
 Vulkan shaders in the local worker.
-The [tool host](src/tools/) builds [qwen-intel-arc tools](src/qwen-fast/src/tools/)
-and supports additional shared plugins. Initialize the submodule for both build modes.
+The [tool host](src/tools/) builds the [ai-intel-arc tools](https://github.com/charlesneimog/ai-intel-arc/tree/main/src/tools)
+and supports additional shared plugins. Both build modes need the download.
 Use `-DCONCENTRATE_QWEN_FAST=OFF` to build without the model or Vulkan.
 The [module guide](docs/modules.md) covers native plugins, MCP and model control.
 

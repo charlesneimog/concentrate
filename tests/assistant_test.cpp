@@ -222,7 +222,17 @@ void Scheduler() {
             ++loads;
             return [&](const Json &messages, const Json &tools, const Output &out,
                        const std::string &schema) {
-                const auto prompt = messages[0]["content"].get<std::string>();
+                // Chats carry the clock and the snapshot next to the question.
+                auto prompt = messages[0]["content"].get<std::string>();
+                std::string question;
+                if (schema.empty()) {
+                    Check(!prompt.contains("Unix timestamp:") &&
+                          !prompt.contains("last_30_minutes_by_category"), "stable system message");
+                    for (const auto &m : messages)
+                        if (m["role"] == "user") question = m["content"].get<std::string>();
+                    prompt += question;
+                    question.resize(question.find("\n\nContext of this request"));
+                }
                 std::tm local{};
                 localtime_r(&now, &local);
                 char offset[16]{};
@@ -234,21 +244,21 @@ void Scheduler() {
                 while (wait && !cancelled)
                     std::this_thread::sleep_for(1ms);
                 if (schema.empty()) {
-                    if (messages.back()["content"] == "public question") {
+                    if (question == "public question") {
                         Check(messages.size() == 2 && !prompt.contains("Article draft") &&
                               !prompt.contains("last_30_minutes_by_category"),
                               "public research never receives the local snapshot or chat history");
                         return Json{{"role", "assistant"}, {"content", "isolated"}};
                     }
-                    if (messages.back()["content"] == "/web disabled") {
+                    if (question == "/web disabled") {
                         Check(tools.empty() && !prompt.contains("Article draft") &&
                               !prompt.contains("last_30_minutes_by_category"), "no automatic context with tools off");
                         out("plain");
                         return Json{{"role", "assistant"}, {"content", "plain"}};
                     }
-                    if (messages.back()["content"] == "Check without a window" ||
-                        messages.back()["content"] == "Check while paused") {
-                        const bool paused = messages.back()["content"] == "Check while paused";
+                    if (question == "Check without a window" ||
+                        question == "Check while paused") {
+                        const bool paused = question == "Check while paused";
                         Check(prompt.contains("Revised article") == !paused &&
                               prompt.contains("last_30_minutes_by_category") == !paused &&
                               !prompt.contains("Article draft"), "fresh snapshot or no data while paused");

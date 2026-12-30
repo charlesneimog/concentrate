@@ -14,6 +14,9 @@ struct Session {
     // Changes on every request. Sent with the question, because the model can only
     // reuse its cached state up to the first difference in the prompt.
     std::string volatileContext;
+    // After the answer, let the model evaluate this turn as the next prompt will
+    // contain it. Pointless if the model is unloaded right away.
+    bool prepare = false;
 };
 
 class AgentRuntime {

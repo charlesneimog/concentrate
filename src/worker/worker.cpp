@@ -36,6 +36,23 @@ static ssize_t output(void *, const char *bytes, size_t n) {
     return n;
 }
 
+// The texts stay owned by the JSON document.
+static std::vector<qwen_message> parse(const nlohmann::json &list) {
+    std::vector<qwen_message> messages;
+    for (const auto &m : list) {
+        const auto &s = m.at("content").get_ref<const std::string &>();
+        if (s.contains('\0'))
+            throw std::invalid_argument("Embedded NUL");
+        const auto &role = m.at("role");
+        qwen_role r = role == "system"      ? QF_SYSTEM
+                      : role == "user"      ? QF_USER
+                      : role == "assistant" ? QF_ASSISTANT
+                                            : QF_TOOL;
+        messages.push_back({r, s.c_str()});
+    }
+    return messages;
+}
+
 int main(int argc, char **argv) {
     if (argc != 2 || prctl(PR_SET_PDEATHSIG, SIGKILL) || getppid() == 1)
         return 1;
@@ -52,18 +69,19 @@ int main(int argc, char **argv) {
         int32_t status = -1;
         try {
             auto request = nlohmann::json::parse(line);
-            std::vector<qwen_message> messages;
-            for (const auto &m : request.at("messages")) {
-                const auto &s = m.at("content").get_ref<const std::string &>();
-                if (s.contains('\0'))
-                    throw std::invalid_argument("Embedded NUL");
-                const auto &role = m.at("role");
-                qwen_role r = role == "system"      ? QF_SYSTEM
-                              : role == "user"      ? QF_USER
-                              : role == "assistant" ? QF_ASSISTANT
-                                                    : QF_TOOL;
-                messages.push_back({r, s.c_str()});
+            if (request.contains("prepare")) {
+                // Optional work between requests. A failure only costs time later.
+#ifdef QWEN_FAST_HAS_PREPARE
+                for (const auto &prompt : request.at("prepare")) {
+                    const auto messages = parse(prompt.at("messages"));
+                    qwen_fast_prepare(engine, messages.data(), messages.size(),
+                                      prompt.value("routing", false));
+                }
+#endif
+                if (!frame(0)) break;
+                continue;
             }
+            const auto messages = parse(request.at("messages"));
 #ifdef QWEN_FAST_HAS_PROGRESS
             status = qwen_fast_generate_ex(engine, messages.data(), messages.size(),
                                            request.at("limit").get<int>(), out,

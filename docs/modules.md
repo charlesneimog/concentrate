@@ -7,15 +7,14 @@ host have independent lifetimes. A tool call can run with the model unloaded.
 ## Build and detach
 
 ```sh
-git submodule update --init --recursive
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
   -DCONCENTRATE_QWEN_FAST=ON
 cmake --build build --parallel 4
 ./build/concentrate
 ```
 
-Open [Concentrate](http://127.0.0.1:7079/). Pick a Qwen3.5 or Qwen3.6
-35B-A3B GGUF and use **Load model** and **Unload model**. Chats can also
+Open [Concentrate](http://127.0.0.1:7079/). Pick a Qwen3.5, Qwen3.6
+or Qwen4-Exp 35B-A3B or MiniCPM5 GGUF and use **Load model** and **Unload model**. Chats can also
 load their selected model on demand. Choose a default under **Manage → Model
 Settings** for scheduled checks. The 16,384 tokens include the prompt, tools,
 history and answer. A scheduled analysis must pass the existing schema and
@@ -25,7 +24,9 @@ you want to prevent scheduled loads.
 `concentrate-qwen` links the static `qwen_fast` CMake target. It calls
 `qwen_fast_init` once, streams calls to `qwen_fast_generate`, then calls
 `qwen_fast_finish` on normal shutdown. A private socket connects the two
-processes. The dashboard waits for the worker to exit before reporting the
+processes. After an answer, the worker evaluates the finished turn with
+`qwen_fast_prepare`, so the next question of the chat starts sooner. This is
+skipped if the model unloads after each request. The dashboard waits for the worker to exit before reporting the
 model as unloaded. Fatal model load errors stay inside the worker.
 
 For a dashboard with no model dependency, configure a separate build.
@@ -37,30 +38,32 @@ cmake --build build-dashboard --parallel 4
 
 ## Source and performance
 
-Concentrate pins [qwen-intel-arc](https://github.com/charlesneimog/qwen-intel-arc/tree/e74f4af573aa934a6469d3058581b81d827a940e)
-as a Git submodule at `src/qwen-fast`. Clone with `--recurse-submodules`
-or run the initialization command above after checkout. The dashboard-only
-build also uses this checkout for native tools. It can run without Vulkan.
+CMake downloads the `main` branch of [ai-intel-arc](https://github.com/charlesneimog/ai-intel-arc)
+to `build/_deps/qwen_fast-src` when it configures. Run `cmake -S . -B build` again
+to update. To use a local checkout, pass
+`-DFETCHCONTENT_SOURCE_DIR_QWEN_FAST=/absolute/path/to/ai-intel-arc`.
+The dashboard-only build also needs this source for native tools. It can run
+without Vulkan.
 
 The [library adapter](../src/worker/engine/) builds the upstream C API in
-library-only mode with the fixed 16,384-token context. CMake applies
-[Arc cache tuning](../src/worker/engine/arc-cache.patch) to build copies.
-The [tool host](../src/tools/) compiles the submodule's tool registry,
+library-only mode with the fixed 16,384-token context.
+The [tool host](../src/tools/) compiles the engine's tool registry,
 MCP, article reader and filesystem providers with a [small patch](../src/tools/host.patch)
 for dynamic plugin discovery and the Concentrate MCP name. Upstream plugins
 exporting `tool_<filename>` become shared modules automatically. The checkout
-stays clean. Review both patches and rerun the tests when changing the pin.
+stays clean. Review the patch and rerun the tests after an engine update.
 
 The [worker](../src/worker/worker.cpp) owns the model. The [tool host](../src/tools/)
 and [C++ adapter](../src/attached_tools.cpp) stay in Concentrate. Other CMake
 projects can use `add_subdirectory` on `src/worker/engine` and link the
-`qwen_fast` target. The [public header](../src/qwen-fast/include/qwen_fast.h)
+`qwen_fast` target. The [public header](https://github.com/charlesneimog/ai-intel-arc/blob/main/include/qwen_fast.h)
 describes its lifetime.
 
 Build the archive independently or test the actual worker from the repository root.
 
 ```sh
-cmake -S src/worker/engine -B build/library -DCMAKE_BUILD_TYPE=Release
+cmake -S src/worker/engine -B build/library -DCMAKE_BUILD_TYPE=Release \
+    -DQWEN_UPSTREAM="$PWD/build/_deps/qwen_fast-src"
 cmake --build build/library --target qwen_fast --parallel 4
 cmake --build build --target worker-bench --parallel 4
 ./build/worker-bench ./build/concentrate-qwen "$HOME/Models/Qwen3.6-35B-A3B-UD-IQ2_M.gguf" 5 > /tmp/qwen-output.txt
@@ -73,14 +76,19 @@ The benchmark uses a short counting prompt, a 256-token warmup and five
 response to stdout for comparison between builds. Loading, prompt processing
 and tool latency are excluded. A long chat or different routing can change throughput.
 
-The [shader build](../src/worker/engine/CMakeLists.txt) compiles and embeds 44
-SPIR-V variants. On supported Intel Arc devices the engine selects striped
-dense weights, hardware DP4A and the [fused MoE down projection](https://github.com/charlesneimog/qwen-intel-arc/blob/e74f4af573aa934a6469d3058581b81d827a940e/shaders/iq.comp).
-The [memory planner](../src/worker/engine/arc-cache.patch) fits complete layers
+The [shader build](../src/worker/engine/CMakeLists.txt) compiles and embeds the
+SPIR-V shaders. On supported Intel Arc devices the engine selects striped
+dense weights, hardware DP4A and the [fused MoE down projection](https://github.com/charlesneimog/ai-intel-arc/blob/main/shaders/iq.comp).
+The memory planner fits complete layers
 first, then uses spare space for additional expert slots. It reuses
 file-backed pages for small spills when memory permits. Larger spills can
 fall back to direct reads. The default batch of 128 controls temporary
 storage independently of the 16,384-token context.
+
+With Qwen4-Exp DMix IQ2_XXS the engine also uses speculative decoding and a
+conversation cache. Both give the output of plain decoding. See
+[QWEN4.md](https://github.com/charlesneimog/ai-intel-arc/blob/main/QWEN4.md). `QWEN_MTP=0` and
+`QWEN_PREFIX_CACHE=0` turn them off.
 
 For diagnostics, set `QWEN_BATCH=512` to use larger prompt batches,
 `QWEN_FIXED_STAGING=1` to disable extra cache slots,
@@ -130,7 +138,7 @@ to inspect available providers. Agent permissions determine which can run.
 
 Each C plugin exports `concentrate_tool_v1()` from a shared library.
 The descriptor in [tools.h](../src/tools/tools.h) provides a name, description,
-argument schema and three lifecycle callbacks. See the [UTC clock](../src/qwen-fast/src/tools/plugins/time.c).
+argument schema and three lifecycle callbacks. See the [UTC clock](https://github.com/charlesneimog/ai-intel-arc/blob/main/src/tools/plugins/time.c).
 The loader initializes each module once per process and finishes it before
 closing the library. Only load trusted code. Native modules have the host's
 privileges. The filesystem tools use a separate read-only bubblewrap sandbox.

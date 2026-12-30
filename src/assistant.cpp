@@ -1124,6 +1124,7 @@ void Assistant::ChatTurn(const Job &job, const Json &config) {
         auto session =
             AgentRuntime::MakeSession(agent, options.context, std::move(registry), warnings);
         session.webTurn = online;
+        session.prepare = !online && config["model"]["unload_minutes"].get<int>() > 0;
         session.system += "\n" + agent["system"].get<std::string>();
         if (has("activity") || has("history")) {
             session.system += "\nProfessional objectives:\n" +

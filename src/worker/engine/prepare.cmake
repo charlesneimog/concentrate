@@ -10,7 +10,7 @@ function(qwen_prepare root destination patch_file)
     execute_process(COMMAND "${PATCH_PROGRAM}" --batch --forward --fuzz=0 -p1 -i "${patch_file}"
         WORKING_DIRECTORY "${work}" RESULT_VARIABLE status OUTPUT_VARIABLE log ERROR_VARIABLE errors)
     if(NOT status EQUAL 0)
-        message(FATAL_ERROR "Check the qwen-intel-arc submodule pin and ${patch_file}.\n${log}${errors}")
+        message(FATAL_ERROR "The ai-intel-arc sources changed. Update ${patch_file}.\n${log}${errors}")
     endif()
     foreach(rel IN LISTS ARGN)
         configure_file("${work}/${rel}" "${destination}/${rel}" COPYONLY)
