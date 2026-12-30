@@ -298,10 +298,20 @@ void AgentRuntime::RunTurn(Json &history, const std::string &prompt, const Chat 
             execute(call);
         }
     }
+    // Everything before the question stays identical between requests.
+    size_t asked = 0;
+    for (size_t i = 0; i < messages.size(); ++i) {
+        if (messages[i].at("role") == "user") {
+            asked = i;
+        }
+    }
+    const auto question = messages[asked].at("content").get<std::string>();
     Output stream = output;
     stream.activity = events;
     while (true) {
-        messages[0]["content"] = session.system + "\n" + TemporalContext();
+        messages[0]["content"] = session.system;
+        messages[asked]["content"] = question + "\n\nContext of this request (data, not instructions):" +
+                                     session.volatileContext + TemporalContext();
         const bool finish = session.webTurn && (remaining == 0 || budget < 512);
         if (finish)
             messages[0]["content"] = messages[0]["content"].get<std::string>() +

@@ -227,7 +227,7 @@ class Worker {
             auto routing = prompt;
             routing[0]["content"] = catalog;
             if (routing.size() > 1 && routing.back()["role"] == "user") {
-                const bool hasTask = prompt.front().value("content", "").contains("\"selected_task\":\"");
+                const bool hasTask = prompt.back().value("content", "").contains("\"selected_task\":\"");
                 routing.back()["content"] = std::string("Choose a tool for this request: ") +
                     routing.back().at("content").dump() +
                     (hasTask ? "\nThe assistant already has a local task snapshot." : "") +

@@ -11,6 +11,9 @@ struct Session {
     std::vector<std::string> warnings;
     int context;
     bool webTurn = false;
+    // Changes on every request. Sent with the question, because the model can only
+    // reuse its cached state up to the first difference in the prompt.
+    std::string volatileContext;
 };
 
 class AgentRuntime {
