@@ -57,6 +57,20 @@ void SQLite::MigrateAssistant() {
             assessment TEXT NOT NULL, executed TEXT NOT NULL DEFAULT '[]',
             error TEXT NOT NULL DEFAULT '', feedback TEXT NOT NULL DEFAULT '');
         CREATE INDEX IF NOT EXISTS ai_schedule_history ON ai_evaluations(schedule,id DESC);
+        CREATE TABLE IF NOT EXISTS ai_runs(
+            id INTEGER PRIMARY KEY AUTOINCREMENT, at REAL NOT NULL, finished REAL,
+            source TEXT NOT NULL, title TEXT NOT NULL, model TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'running', error TEXT NOT NULL DEFAULT '',
+            conversation_id INTEGER REFERENCES ai_conversations(id) ON DELETE CASCADE);
+        CREATE INDEX IF NOT EXISTS ai_run_conversation ON ai_runs(conversation_id);
+        CREATE TABLE IF NOT EXISTS ai_steps(
+            id INTEGER PRIMARY KEY, run_id INTEGER NOT NULL REFERENCES ai_runs(id) ON DELETE CASCADE,
+            at REAL NOT NULL, kind TEXT NOT NULL, data TEXT NOT NULL);
+        CREATE INDEX IF NOT EXISTS ai_run_steps ON ai_steps(run_id,id);
+        UPDATE ai_runs SET status='interrupted',finished=at WHERE status='running';
+        CREATE TABLE IF NOT EXISTS ai_posts(
+            id INTEGER PRIMARY KEY AUTOINCREMENT, created_at REAL NOT NULL, updated_at REAL NOT NULL,
+            status TEXT NOT NULL, posted_at REAL, data TEXT NOT NULL);
     )sql");
     m_ChatSearch = sqlite3_compileoption_used("ENABLE_FTS5");
     if (m_ChatSearch) {
@@ -171,7 +185,7 @@ Json SQLite::Conversations(const std::string &query, int limit, int offset, std:
                "instr(lower(c.title),lower(?1))>0 GROUP BY c.id";
     }
     sql += " ORDER BY c.updated_at DESC,c.id DESC LIMIT ?3 OFFSET ?4";
-    Statement rows(m_Db, sql.c_str());
+    Statement rows(m_Read, sql.c_str());
     if (query.empty())
         rows.Bind(1, id);
     else {
@@ -200,7 +214,7 @@ Json SQLite::Conversations(const std::string &query, int limit, int offset, std:
 
 Json SQLite::Messages(std::int64_t id, int limit, int offset, bool details) {
     std::lock_guard lock(m_DbMutex);
-    Statement rows(m_Db, "SELECT id,role,content,created_at,metadata FROM ai_messages WHERE "
+    Statement rows(m_Read, "SELECT id,role,content,created_at,metadata FROM ai_messages WHERE "
                          "conversation_id=? ORDER BY id DESC LIMIT ? OFFSET ?");
     rows.Bind(1, id);
     rows.Bind(2, limit);
@@ -213,7 +227,7 @@ Json SQLite::Messages(std::int64_t id, int limit, int offset, bool details) {
                         {"created_at", rows.Number(3)},
                         {"metadata", Json::parse(rows.Text(4))}};
         if (details && rows.Text(1) == "assistant") {
-            Statement tools(m_Db, "SELECT tool_name,arguments,result,status,created_at FROM "
+            Statement tools(m_Read, "SELECT tool_name,arguments,result,status,created_at FROM "
                                   "ai_tools WHERE message_id=? ORDER BY id");
             tools.Bind(1, rows.Integer(0));
             while (tools.Row())
@@ -233,7 +247,7 @@ Json SQLite::Messages(std::int64_t id, int limit, int offset, bool details) {
 // domains), or routes. Only count observed intervals inside the requested window.
 Json SQLite::FocusCategories(double from, double to) {
     std::lock_guard lock(m_DbMutex);
-    Statement rows(m_Db, R"sql(
+    Statement rows(m_Read, R"sql(
         WITH intervals AS (
             SELECT substr(task_category,1,64) AS category, state,
                    min(end_time,?2)-max(start_time,?1) AS seconds
@@ -280,7 +294,7 @@ Json SQLite::Activity(double from, double to, int limit) {
         row.Bind(2, to);
         row.Bind(3, limit);
     };
-    Statement events(m_Db, R"sql(
+    Statement events(m_Read, R"sql(
         SELECT app_id,substr(title,1,240),task_category,state,max(start_time,?1),min(end_time,?2)
         FROM focus_log WHERE end_time>?1 AND start_time<?2
         ORDER BY end_time DESC LIMIT ?3
@@ -296,7 +310,7 @@ Json SQLite::Activity(double from, double to, int limit) {
     // The focus log substitutes browser subjects for app IDs. Behavior observations preserve both.
     for (bool sites : {false, true}) {
         Statement usage(
-            m_Db,
+            m_Read,
             sites
                 ? "SELECT subject,sum(min(end,?2)-max(start,?1)) AS seconds,route FROM "
                   "behavior_observations "
@@ -312,13 +326,13 @@ Json SQLite::Activity(double from, double to, int limit) {
             data[sites ? "websites" : "applications"].push_back(entry);
         }
     }
-    Statement idle(m_Db, "SELECT sum(min(end,?2)-max(start,?1)) FROM behavior_observations WHERE "
+    Statement idle(m_Read, "SELECT sum(min(end,?2)-max(start,?1)) FROM behavior_observations WHERE "
                          "end>?1 AND start<?2 AND state=?3");
     idle.Bind(1, from);
     idle.Bind(2, to);
     idle.Bind(3, static_cast<int>(BehaviorState::IDLE));
     if (idle.Row()) data["idle_seconds"] = idle.Number(0);
-    Statement sessions(m_Db,
+    Statement sessions(m_Read,
                        "SELECT max(start,?1),min(end,?2),project,task FROM behavior_observations "
                        "WHERE end>?1 AND start<?2 AND pomodoro=1 ORDER BY end DESC LIMIT ?3");
     range(sessions);
@@ -332,7 +346,7 @@ Json SQLite::Activity(double from, double to, int limit) {
 
 Json SQLite::AssistantValue(const std::string &key) {
     std::lock_guard lock(m_DbMutex);
-    Statement row(m_Db, "SELECT value FROM ai_settings WHERE key=?");
+    Statement row(m_Read, "SELECT value FROM ai_settings WHERE key=?");
     row.Bind(1, key);
     if (row.Row()) return Json::parse(row.Text(0));
     return nullptr;
@@ -352,7 +366,7 @@ void SQLite::SaveAssistantValue(const std::string &key, const Json &value, const
 
 Json SQLite::AssistantAudit(int offset) {
     std::lock_guard lock(m_DbMutex);
-    Statement row(m_Db, "SELECT at,entry FROM ai_audit ORDER BY id DESC LIMIT 25 OFFSET ?");
+    Statement row(m_Read, "SELECT at,entry FROM ai_audit ORDER BY id DESC LIMIT 25 OFFSET ?");
     row.Bind(1, offset);
     auto result = Json::array();
     while (row.Row())
@@ -390,7 +404,7 @@ void SQLite::EvaluationFeedback(std::int64_t id, const std::string &feedback) {
 
 Json SQLite::VisibilityPlan(const std::string &day, const std::string &space) {
     std::lock_guard lock(m_DbMutex);
-    Statement row(m_Db, R"sql(
+    Statement row(m_Read, R"sql(
         SELECT id,assessment,executed FROM ai_evaluations WHERE schedule='visibility_07'
         AND json_extract(assessment,'$.day')=? AND json_extract(assessment,'$.space')=?
         AND json_type(assessment,'$.tasks')='array' ORDER BY id DESC LIMIT 1
@@ -406,7 +420,7 @@ Json SQLite::VisibilityPlan(const std::string &day, const std::string &space) {
 
 Json SQLite::Evaluations(int limit, int offset, const std::string &schedule) {
     std::lock_guard lock(m_DbMutex);
-    Statement rows(m_Db, "SELECT id,at,assessment,executed,error,feedback FROM ai_evaluations "
+    Statement rows(m_Read, "SELECT id,at,assessment,executed,error,feedback FROM ai_evaluations "
                          "WHERE (?1='' OR schedule=?1) ORDER BY id DESC LIMIT ?2 OFFSET ?3");
     rows.Bind(1, schedule);
     rows.Bind(2, limit);
@@ -535,7 +549,7 @@ Json SQLite::AccessContext(const std::string &domain, const std::string &route, 
     std::lock_guard lock(m_DbMutex);
     const auto now = Now();
     Json result = {{"levels",Json::array()}};
-    Statement counts(m_Db,R"sql(
+    Statement counts(m_Read,R"sql(
         SELECT level,count(*),sum(returned_at IS NOT NULL),sum(following IS NOT NULL),
                sum(feedback IN ('unnecessary','planned')),sum(at>?1-1800),
                sum(overridden),max(at)
@@ -545,7 +559,7 @@ Json SQLite::AccessContext(const std::string &domain, const std::string &route, 
     while (counts.Row()) result["levels"].push_back({{"level",counts.Integer(0)},{"attempts",counts.Integer(1)},
         {"returns",counts.Integer(2)},{"observed",counts.Integer(3)},{"unnecessary",counts.Integer(4)},
         {"recent",counts.Integer(5)},{"overrides",counts.Integer(6)},{"last",counts.Number(7)}});
-    Statement eval(m_Db,R"sql(
+    Statement eval(m_Read,R"sql(
         SELECT id,assessment,feedback,at FROM ai_evaluations
         WHERE schedule='focus_check' AND at>? AND error='' ORDER BY id DESC LIMIT 1
     )sql");
@@ -570,7 +584,7 @@ Json SQLite::Accountability(double from, double to) {
     Json result = Json::object();
     const auto rows = [&](const char *key, const char *sql, auto convert) {
         auto &list = result[key] = Json::array();
-        Statement row(m_Db,sql);
+        Statement row(m_Read,sql);
         row.Bind(1,from); row.Bind(2,to);
         while (row.Row()) list.push_back(convert(row));
     };
@@ -622,4 +636,241 @@ Json SQLite::Accountability(double from, double to) {
         {"kind",InterventionName(static_cast<InterventionKind>(r.Integer(1)))},{"outcome",r.Text(2)},
         {"feedback",r.IsNull(3)?"":FeedbackName(static_cast<FeedbackAction>(r.Integer(3)))}};});
     return result;
+}
+
+namespace {
+constexpr int kKeptRuns = 200;
+
+Json SafeText(Json value) {
+    if (value.is_string()) {
+        const auto &text = value.get_ref<const std::string &>();
+        return Secrets::Sensitive(text) ? Json("[credential omitted]") : value;
+    }
+    if (value.is_structured())
+        for (auto &item : value) item = SafeText(std::move(item));
+    return value;
+}
+}
+
+std::int64_t SQLite::StartRun(const std::string &source, const std::string &title,
+                              std::int64_t conversation) {
+    std::lock_guard lock(m_DbMutex);
+    Transaction transaction(m_Db);
+    Statement prune(m_Db, "DELETE FROM ai_runs WHERE id NOT IN "
+                          "(SELECT id FROM ai_runs ORDER BY id DESC LIMIT ?)");
+    prune.Bind(1, kKeptRuns - 1);
+    prune.Write();
+    Statement row(m_Db, "INSERT INTO ai_runs(at,source,title,conversation_id) VALUES(?,?,?,NULLIF(?,0))");
+    row.Bind(1, Now());
+    row.Bind(2, source);
+    row.Bind(3, ChatText(title));
+    row.Bind(4, conversation);
+    row.Write();
+    const auto id = sqlite3_last_insert_rowid(m_Db);
+    transaction.Commit();
+    return id;
+}
+
+void SQLite::AddRunStep(std::int64_t run, const std::string &kind, const Json &data) {
+    std::lock_guard lock(m_DbMutex);
+    // The log may have been cleared while this run was active.
+    Statement row(m_Db, "INSERT INTO ai_steps(run_id,at,kind,data) SELECT id,?2,?3,?4 FROM ai_runs WHERE id=?1");
+    row.Bind(1, run);
+    row.Bind(2, Now());
+    row.Bind(3, kind);
+    row.Bind(4, Dump(SafeText(data)));
+    row.Write();
+}
+
+// Skipped checks that never reached the model leave no entry.
+void SQLite::FinishRun(std::int64_t run, const std::string &model, const std::string &error) {
+    std::lock_guard lock(m_DbMutex);
+    Transaction transaction(m_Db);
+    Statement row(m_Db, "UPDATE ai_runs SET finished=?2,model=?3,status=?4,error=?5 WHERE id=?1");
+    row.Bind(1, run);
+    row.Bind(2, Now());
+    row.Bind(3, model);
+    row.Bind(4, error.empty() ? "done" : error == "Cancelled" ? "cancelled" : "failed");
+    row.Bind(5, ChatText(error));
+    row.Write();
+    Statement empty(m_Db, "DELETE FROM ai_runs WHERE id=?1 AND error='' AND NOT EXISTS"
+                          "(SELECT 1 FROM ai_steps WHERE run_id=?1)");
+    empty.Bind(1, run);
+    empty.Write();
+    transaction.Commit();
+}
+
+Json SQLite::Runs(int limit, int offset, bool actionsOnly) {
+    std::lock_guard lock(m_DbMutex);
+    Statement rows(m_Read, R"sql(
+        SELECT id,at,finished,source,title,model,status,error,coalesce(conversation_id,0),
+               (SELECT count(*) FROM ai_steps WHERE run_id=r.id AND kind='request'),
+               (SELECT count(*) FROM ai_steps WHERE run_id=r.id AND kind='tool'),
+               (SELECT json_group_array(json(data)) FROM ai_steps WHERE run_id=r.id AND kind='action')
+        FROM ai_runs r WHERE ?3=0 OR EXISTS(SELECT 1 FROM ai_steps WHERE run_id=r.id AND kind='action')
+        ORDER BY id DESC LIMIT ?1 OFFSET ?2
+    )sql");
+    rows.Bind(1, limit);
+    rows.Bind(2, offset);
+    rows.Bind(3, int(actionsOnly));
+    auto result = Json::array();
+    while (rows.Row())
+        result.push_back({{"id", rows.Integer(0)}, {"at", rows.Number(1)},
+                          {"finished", rows.IsNull(2) ? Json() : Json(rows.Number(2))},
+                          {"source", rows.Text(3)}, {"title", rows.Text(4)}, {"model", rows.Text(5)},
+                          {"status", rows.Text(6)}, {"error", rows.Text(7)},
+                          {"conversation", rows.Integer(8)}, {"requests", rows.Integer(9)},
+                          {"tools", rows.Integer(10)}, {"actions", Json::parse(rows.Text(11))}});
+    return result;
+}
+
+Json SQLite::RunSteps(std::int64_t run) {
+    std::lock_guard lock(m_DbMutex);
+    Statement rows(m_Read, "SELECT at,kind,data FROM ai_steps WHERE run_id=? ORDER BY id");
+    rows.Bind(1, run);
+    auto result = Json::array();
+    while (rows.Row())
+        result.push_back({{"at", rows.Number(0)}, {"kind", rows.Text(1)}, {"data", Json::parse(rows.Text(2))}});
+    return result;
+}
+
+void SQLite::ClearRuns() {
+    std::lock_guard lock(m_DbMutex);
+    Transaction transaction(m_Db);
+    Exec(m_Db, "DELETE FROM ai_runs");
+    Audit(m_Db, {{"action", "clear_activity_log"}});
+    transaction.Commit();
+}
+
+// Count only time that matched the planned task. Titles come from Anytype, never from windows.
+Json SQLite::ProjectWork(double from, double to) {
+    std::lock_guard lock(m_DbMutex);
+    Statement rows(m_Read, R"sql(
+        SELECT o.project,coalesce(t.title,''),sum(min(o.end,?2)-max(o.start,?1)),max(o.end)
+        FROM behavior_observations o
+        LEFT JOIN (SELECT task,max(title) AS title FROM task_evidence GROUP BY task) t ON t.task=o.task
+        WHERE o.end>?1 AND o.start<?2 AND o.state IN (0,1) AND o.relevance>=0.7
+        GROUP BY 1,2
+    )sql");
+    rows.Bind(1, from);
+    rows.Bind(2, to);
+    auto result = Json::array();
+    while (rows.Row())
+        result.push_back({{"project", rows.Text(0)}, {"task", rows.Text(1)},
+                          {"seconds", rows.Number(2)}, {"last", rows.Number(3)}});
+    return result;
+}
+
+std::int64_t SQLite::SavePost(const Json &post) {
+    std::lock_guard lock(m_DbMutex);
+    auto data = post;
+    const auto id = post.value("id", std::int64_t{});
+    const auto status = post.at("status").get<std::string>();
+    for (const char *key : {"id", "status", "created_at", "updated_at", "posted_at"}) data.erase(key);
+    Statement row(m_Db, id ? "UPDATE ai_posts SET updated_at=?1,status=?2,data=?3,posted_at=CASE WHEN "
+                             "?2='posted' THEN coalesce(posted_at,?1) END WHERE id=?4"
+                           : "INSERT INTO ai_posts(created_at,updated_at,status,data,posted_at) "
+                             "VALUES(?1,?1,?2,?3,CASE WHEN ?2='posted' THEN ?1 END)");
+    row.Bind(1, Now());
+    row.Bind(2, status);
+    row.Bind(3, Dump(SafeText(data)));
+    if (id) row.Bind(4, id);
+    row.Write();
+    if (id && !sqlite3_changes(m_Db)) throw std::invalid_argument("Post not found.");
+    return id ? id : sqlite3_last_insert_rowid(m_Db);
+}
+
+void SQLite::DeletePost(std::int64_t id) {
+    std::lock_guard lock(m_DbMutex);
+    Statement row(m_Db, "DELETE FROM ai_posts WHERE id=?");
+    row.Bind(1, id);
+    row.Write();
+}
+
+Json SQLite::Posts() {
+    std::lock_guard lock(m_DbMutex);
+    Statement rows(m_Read, "SELECT id,created_at,updated_at,status,posted_at,data FROM ai_posts "
+                         "ORDER BY coalesce(posted_at,updated_at) DESC,id DESC LIMIT 200");
+    auto result = Json::array();
+    while (rows.Row()) {
+        auto post = Json::parse(rows.Text(5));
+        post.update({{"id", rows.Integer(0)}, {"created_at", rows.Number(1)},
+                     {"updated_at", rows.Number(2)}, {"status", rows.Text(3)},
+                     {"posted_at", rows.IsNull(4) ? Json() : Json(rows.Number(4))}});
+        result.push_back(std::move(post));
+    }
+    return result;
+}
+
+Json SQLite::DayActivity(double from, double to) {
+    std::lock_guard lock(m_DbMutex);
+    Json result = {{"hours", Json::array()}, {"windows", Json::array()}, {"categories", Json::array()},
+                   {"focused", 0.0}, {"unfocused", 0.0}, {"unknown", 0.0}};
+    const int count = std::max(1, static_cast<int>((to - from + 3599) / 3600));
+    for (int i = 0; i < count; ++i)
+        result["hours"].push_back({{"at", from + i * 3600}, {"focused", 0.0}, {"unfocused", 0.0}, {"unknown", 0.0}});
+    Statement rows(m_Read, "SELECT max(start_time,?1),min(end_time,?2),state FROM focus_log "
+                         "WHERE end_time>?1 AND start_time<?2 AND end_time>start_time AND state IN (1,2,5)");
+    rows.Bind(1, from);
+    rows.Bind(2, to);
+    while (rows.Row()) {
+        const auto state = rows.Integer(2);
+        const auto *key = state == 1 ? "focused" : state == 2 ? "unfocused" : "unknown";
+        const double end = rows.Number(1);
+        result[key] = result[key].get<double>() + end - rows.Number(0);
+        for (double at = rows.Number(0); at < end;) {
+            const int hour = std::min(count - 1, static_cast<int>((at - from) / 3600));
+            const double next = hour == count - 1 ? end : std::min(end, from + (hour + 1) * 3600.0);
+            auto &cell = result["hours"][hour][key];
+            cell = cell.get<double>() + next - at;
+            at = next;
+        }
+    }
+    const auto grouped = [&](const char *key, const char *sql) {
+        Statement row(m_Read, sql);
+        row.Bind(1, from);
+        row.Bind(2, to);
+        while (row.Row()) {
+            const auto name = row.Text(1);
+            if (Secrets::Sensitive(name)) continue;
+            result[key].push_back({{"app", row.Text(0)}, {"name", name}, {"seconds", row.Number(2)},
+                                   {"focused", row.Number(3)}});
+        }
+    };
+    grouped("windows", R"sql(
+        SELECT app_id,CASE title WHEN 'unknown' THEN app_id ELSE substr(title,1,160) END,sum(min(end_time,?2)-max(start_time,?1)),
+               coalesce(sum(min(end_time,?2)-max(start_time,?1)) FILTER (WHERE state=1),0)
+        FROM focus_log WHERE end_time>?1 AND start_time<?2 AND end_time>start_time AND state IN (1,2,5)
+            AND title<>'' GROUP BY 1,2 HAVING sum(min(end_time,?2)-max(start_time,?1))>=30
+        ORDER BY 3 DESC LIMIT 15
+    )sql");
+    grouped("categories", R"sql(
+        SELECT '',task_category,sum(min(end_time,?2)-max(start_time,?1)),
+               coalesce(sum(min(end_time,?2)-max(start_time,?1)) FILTER (WHERE state=1),0)
+        FROM focus_log WHERE end_time>?1 AND start_time<?2 AND end_time>start_time AND state IN (1,2,5)
+            AND task_category<>'' GROUP BY 2 ORDER BY 3 DESC LIMIT 8
+    )sql");
+    return result;
+}
+
+Json SQLite::DayActions(double from, double to) {
+    std::lock_guard lock(m_DbMutex);
+    Statement rows(m_Read, "SELECT data FROM ai_steps WHERE kind='action' AND at>=? AND at<? ORDER BY id LIMIT 50");
+    rows.Bind(1, from);
+    rows.Bind(2, to);
+    auto result = Json::array();
+    while (rows.Row()) result.push_back(Json::parse(rows.Text(0)));
+    return result;
+}
+
+Json SQLite::DayReview(const std::string &day) {
+    std::lock_guard lock(m_DbMutex);
+    Statement row(m_Read, "SELECT id,at,assessment FROM ai_evaluations WHERE schedule='day_review' AND error='' "
+                        "AND json_extract(assessment,'$.day')=? ORDER BY id DESC LIMIT 1");
+    row.Bind(1, day);
+    if (!row.Row()) return nullptr;
+    auto review = Json::parse(row.Text(2));
+    review["id"] = row.Integer(0);
+    review["at"] = row.Number(1);
+    return review;
 }

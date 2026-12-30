@@ -48,6 +48,8 @@ class Anytype {
     nlohmann::json GetTasks(bool refresh = false);
     nlohmann::json GetCategoriesOfTasks();
     nlohmann::json GetPage(const std::string &id);
+    std::string CreateTask(const std::string &space, const std::string &title,
+                           const std::string &replay, const std::string &day = {});
     std::string CreateDailyTask(const std::string &space, const std::string &day,
                                 const std::string &title, int slot);
 

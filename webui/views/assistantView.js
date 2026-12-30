@@ -2,10 +2,11 @@ import { assistantRequest as request } from "../api/client.js";
 import { escapeHtml } from "../utils/helpers.js";
 
 import { icon, setupChat } from "./arcChat.js";
+import { actionLine, isAction, runCard, runDetails } from "./activityLog.js";
 import { sourceList, thinking } from "./chatActivity.js";
 import { renderReply } from "./chatMarkdown.js";
 
-const sections = ["Tools", "Agents", "Schedules", "AI Evaluations",
+const sections = ["Activity Log", "Tools", "Agents", "Schedules", "AI Evaluations",
     "Focus Rules", "Model Settings", "AI Permissions"];
 const element = (name) => document.getElementById("ai-" + name);
 const date = (at) => at ? new Date(at * 1000).toLocaleString() : "—";
@@ -20,6 +21,7 @@ const visibilityTitles = new Map([
 ]);
 
 function scheduleTitle(name, schedule) {
+    if (name === "day_review") return "Day review";
     if (schedule && !("visibility" in schedule)) return name;
     return visibilityTitles.get(name) ?? name;
 }
@@ -158,6 +160,7 @@ export class AssistantView {
         element("back").onclick = () => this.showChat();
         element("choose").onclick = () => setView("tasks");
         element("toggle").onclick = element("history").onclick = () => run(() => this.open("Chat History"));
+        element("log").onclick = () => run(() => this.open("Activity Log"));
         for (const menu of [element("manage"), element("options")]) {
             document.addEventListener("click", (event) => {
                 if (!menu.contains(event.target)) menu.open = false;
@@ -268,6 +271,12 @@ export class AssistantView {
             "Loading…" : status.loaded ? "Unload model" : "Load model";
         power.disabled = status.unloading || status.queued > 0 || !!status.active;
         element("pause").textContent = status.paused ? "Resume automation" : "Pause automation";
+        // Follow a finished run, but never close something that is being read.
+        const work = status.active + "/" + status.queued;
+        const changed = this.work !== undefined && this.work !== work;
+        this.work = work;
+        if (changed && this.section === "Activity Log" && !this.logOffset && !this.panel.querySelector("details[open]"))
+            run(() => this.open("Activity Log"));
         for (const node of this.panel.querySelectorAll("[data-schedule]")) {
             const item = status.schedules[node.dataset.schedule];
             if (item) node.textContent = `Last ${date(item.last)} · Next ${date(item.next)}`;
@@ -332,6 +341,7 @@ export class AssistantView {
         }
         if (section === "Agents") this.agents(agents);
         if (section === "Schedules") this.schedules(this.status.schedules);
+        if (section === "Activity Log") await this.activityLog(offset);
         if (section === "AI Evaluations") await this.evaluations(offset);
         if (section === "Focus Rules") await this.rules(offset);
     }
@@ -396,6 +406,7 @@ export class AssistantView {
         if (!this.selectedModel) picker.add(new Option("Select a model", ""));
         for (const [path, name] of this.models) {
             const label = name.replace(/^(Qwen3\.[56])-35B-A3B-UD-(IQ[\w]+)$/, "$1 · 35B · $2")
+                .replace(/^Qwen4-35B-A3B-DMix-(IQ[\w]+)-00001-of-\d+$/, "Qwen4 · 35B · $1")
                 .replace(/^MiniCPM5-15B-A2\.5B-Q4_K_M$/, "MiniCPM5 · 15B · Q4_K_M");
             picker.add(new Option(label + (path === saved ? " (default)" : ""), path));
         }
@@ -445,6 +456,7 @@ export class AssistantView {
         const addSources = row.tools?.length && sourceList(body);
         for (const tool of row.tools || []) {
             addSources(tool);
+            if (isAction(tool.tool)) node.append(actionLine({ action: tool.tool, arguments: tool.arguments, outcome: tool.result }));
             const query = typeof tool.query === "string" ? tool.query : "";
             node.insertAdjacentHTML("beforeend", `<details><summary title="${escape(tool.tool)}">${escape(toolTitle(tool.tool))} · ${escape(tool.state)}${query ? " · " + escape(query.slice(0, 120)) : ""}</summary>
                 <pre>${pretty(tool.arguments)}\n${pretty(tool.result)}</pre></details>`);
@@ -453,6 +465,7 @@ export class AssistantView {
         for (const warning of row.metadata?.warnings || []) {
             if (!user) node.insertAdjacentHTML("beforeend", `<small>${escape(warning)}</small>`);
         }
+        if (row.metadata?.run && !user) node.append(runDetails(row.metadata.run));
         return body;
     }
 
@@ -594,6 +607,31 @@ export class AssistantView {
         this.panel.append(actions);
         if (offset) button(actions, "Previous", () => this.open(this.section, offset - size));
         if (count === size) button(actions, "Next", () => this.open(this.section, offset + size));
+    }
+
+    async activityLog(offset) {
+        const rows = await request("runs", { offset, actions: !!this.onlyActions });
+        if (this.section !== "Activity Log") return;
+        this.logOffset = offset;
+        this.panel.replaceChildren();
+        const intro = card(this.panel, `<p>Every request to the model, its raw answer and what Concentrate did with it.
+            The latest 200 runs stay on this computer. They can include window titles and task names.</p>`);
+        button(intro, this.onlyActions ? "Show all runs" : "Only runs with actions", () => {
+            this.onlyActions = !this.onlyActions;
+            return this.open("Activity Log");
+        });
+        button(intro, "Refresh", () => this.open("Activity Log", offset));
+        button(intro, "Clear log", async () => {
+            if (!confirm("Delete the activity log? Chats, evaluations and tasks stay.")) return;
+            await request("runs_clear");
+            await this.open("Activity Log");
+        });
+        if (!rows.length) card(this.panel, "<p>Nothing here yet. Send a message or run a schedule.</p>");
+        for (const row of rows) {
+            const title = row.source === "schedule" ? scheduleTitle(row.title, this.status.schedules[row.title]).replaceAll("_", " ") : row.title;
+            this.panel.append(runCard(row, title));
+        }
+        this.paging(offset, rows.length);
     }
 
     async history(offset) {
@@ -817,6 +855,7 @@ export class AssistantView {
                 ${row.error ? `<p class="text-red-500">${escape(row.error)}</p>` : ""}
                 <details><summary>Evidence and actions (${row.executed.length})</summary><pre>${pretty(row)}</pre></details>
                 <p>${escape(row.feedback)}</p>`);
+            if (row.run && (row.ai_assessed || row.error)) actions.before(runDetails(row.run));
             button(actions, "Give feedback", async () => {
                 const feedback = prompt("Feedback on this assessment", row.feedback);
                 if (feedback === null) return;

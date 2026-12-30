@@ -27,6 +27,7 @@ void Storage() {
     std::int64_t id;
     {
         SQLite db(file);
+        Check(db.ReadsAreProtected(), "the model reads through a read-only connection");
         db.InsertEventNew("editor", "old", "Work", 100, 200, 100, 1);
         id = db.CreateConversation("Initial", "local.gguf", agent);
         db.SaveTurn(id, "Discuss strategy", "Saturday", meta, Json::array({tool}));
@@ -484,6 +485,188 @@ void Scheduler() {
     assistant.Stop();
     Check(started, "interrupt active inference on shutdown");
 }
+
+void Studio() {
+    using namespace std::chrono_literals;
+    SQLite db(":memory:");
+    Anytype api("http://127.0.0.1", [](auto &) { return std::string{}; });
+    const auto now = static_cast<double>(std::time(nullptr));
+    std::vector<Json> seen;
+    std::vector<std::string> replies;
+    std::vector<bool> direct;
+    auto loader = [&](const ModelOptions &, std::atomic<bool> &) {
+        return [&](const Json &messages, const Json &, const Output &out, const std::string &) {
+            Check(static_cast<bool>(out.trace), "every model call can be traced");
+            out.trace({{"kind", "request"}, {"purpose", "answer"}, {"messages", messages}});
+            seen.push_back(messages);
+            direct.push_back(out.direct);
+            const auto text = replies.front();
+            replies.erase(replies.begin());
+            out.trace({{"kind", "reply"}, {"purpose", "answer"}, {"text", text}, {"complete", true}});
+            return Json{{"role", "assistant"}, {"content", text}};
+        };
+    };
+    Assistant assistant(db, api, [] {}, loader);
+    auto call = [&](const std::string &name, Json body = Json::object()) { return assistant.Request(name, body); };
+    auto rejects = [&](const std::string &name, const Json &body) {
+        try {
+            call(name, body);
+        } catch (const std::exception &) {
+            return true;
+        }
+        return false;
+    };
+    auto idle = [&] {
+        for (int i = 0; i < 3000; ++i) {
+            const auto status = call("status");
+            if (status["active"] == "" && status["queued"] == 0) return;
+            std::this_thread::sleep_for(1ms);
+        }
+        Check(false, "studio worker timeout");
+    };
+    call("model", {{"path", "/test.gguf"}});
+
+    // Projects count focused time on matching tasks and limit work in progress.
+    db.ObserveTask("space", {{"id", "t1"}, {"title", "Article about OpenScofo"}, {"done", false}});
+    auto interval = [&](double from, double to, const char *task, BehaviorState state) {
+        BehaviorInterval item{};
+        item.start = from;
+        item.end = to;
+        item.state = state;
+        item.activity.task = task;
+        item.activity.relevance = 1;
+        return item;
+    };
+    db.SaveBehavior({interval(now - 7200, now - 3600, "t1", BehaviorState::FOCUSED_WORK),
+                     interval(now - 3600, now - 1800, "t1", BehaviorState::DISTRACTION),
+                     interval(now - 1800, now - 900, "other", BehaviorState::FOCUSED_WORK)}, {}, {}, nullptr);
+    auto project = [](const char *name, bool active) {
+        return Json{{"name", name}, {"outcome", "Paper"}, {"next", "Write intro"}, {"hours", 4}, {"active", active}};
+    };
+    call("studio_save", {{"projects", {project("openscofo", true), project("Parked", false)}},
+                         {"profile", {{"about", "I research score following"}, {"language", "English"}}},
+                         {"weekly_posts", 1}, {"done", {"orcid", "bogus"}}});
+    auto studio = call("studio");
+    Check(studio["projects"][0]["hours_last_7_days"] == 1.0 && studio["projects"][0]["days_since_work"] == 0 &&
+              studio["projects"][1]["days_since_work"].is_null(), "focused project time");
+    Check(studio["done"] == Json::array({"orcid"}), "known groundwork only");
+    Check(rejects("studio_save", {{"projects", {project("aa", true), project("bb", true), project("cc", true),
+                                                project("dd", true)}}}), "three active projects");
+    Check(rejects("studio_save", {{"projects", {project("aa", true), project("AA", false)}}}), "unique projects");
+    Check(rejects("studio_save", {{"profile", {{"about", "password: x"}}}}), "no credentials in the profile");
+    Check(rejects("studio_task", {{"title", "Task"}}), "Anytype required");
+
+    // An unusable reply is corrected once, and both attempts stay visible.
+    const std::string longText(400, 'x');
+    const Json post = {{"format", "reel"}, {"hook", longText}, {"caption", "Listen"}, {"visuals", "Score"},
+                       {"hashtags", "#puredata"}, {"check", "Version"}};
+    auto incomplete = post;
+    incomplete.erase("caption");
+    replies = {incomplete.dump(), post.dump()};
+    call("draft", {{"platform", "instagram"}, {"project", "openscofo"}, {"note", "New demo"}});
+    idle();
+    studio = call("studio");
+    Check(studio["posts"].size() == 1 && studio["posts"][0]["status"] == "draft" &&
+              studio["posts"][0]["hook"].get<std::string>().size() == 240 && studio["posted_last_7_days"] == 0,
+          "save a draft with an overlong field shortened");
+    Check(seen.size() == 2 && seen[1].size() == 4 &&
+              seen[1].back()["content"].get<std::string>().contains("reply is missing caption"),
+          "explain the mistake to the model");
+    const auto prompt = seen[0].back()["content"].get<std::string>();
+    Check(prompt.contains("Article about OpenScofo") && prompt.contains("score following") && prompt.contains("New demo"),
+          "drafts use the profile, request and recorded task");
+    auto runs = call("runs");
+    Check(runs.size() == 1 && runs[0]["source"] == "draft" && runs[0]["status"] == "done" &&
+              runs[0]["requests"] == 2 && runs[0]["actions"][0]["action"] == "save_post_draft" &&
+              runs[0]["id"] == studio["posts"][0]["run"], "log the run and its action");
+    const auto steps = call("run_steps", {{"id", runs[0]["id"]}});
+    std::string kinds;
+    for (const auto &step : steps) kinds += step["kind"].get<std::string>() + " ";
+    Check(kinds == "request reply rejected request reply action ", "ordered steps");
+    Check(steps[0]["data"]["messages"][1]["content"] == prompt &&
+              steps[3]["data"]["messages"][1]["repeats"] == 1 && steps[3]["data"]["messages"][3].contains("content"),
+          "exact prompt stored once");
+
+    replies = {"broken", "still broken"};
+    call("draft", {{"platform", "blog"}});
+    idle();
+    runs = call("runs");
+    Check(runs[0]["status"] == "failed" && runs[0]["error"].get<std::string>().contains("valid JSON") &&
+              runs[0]["actions"].empty() && call("studio")["posts"].size() == 1, "give up without saving anything");
+    Check(call("runs", {{"actions", true}}).size() == 1, "filter runs with actions");
+
+    // Publishing is recorded only when the user says so.
+    auto saved = call("studio")["posts"][0];
+    saved["status"] = "posted";
+    saved["url"] = "javascript:alert(1)";
+    Check(rejects("post_save", saved), "https links only");
+    saved["url"] = "https://www.instagram.com/p/example";
+    call("post_save", saved);
+    Check(call("studio")["posted_last_7_days"] == 1, "weekly progress");
+    call("post_delete", {{"id", saved["id"]}});
+    Check(call("studio")["posts"].empty(), "delete post");
+
+    // Chat turns link to their run. Deleting the chat deletes what was sent.
+    replies = {"Write the introduction."};
+    const auto id = call("new", {{"title", "Help"}, {"agent", "visibility"}})["id"];
+    assistant.Observe({{"status", "active"}, {"window_id", 1}, {"task", "Article"}}, {}, {});
+    httplib::Response response;
+    assistant.Stream({{"id", id}, {"agent", "visibility"}, {"prompt", "What now?"}}, response);
+    idle();
+    const auto sent = seen.back().back()["content"].get<std::string>();
+    Check(direct.front() && !direct.back(), "drafts answer directly, chats may reason");
+    Check(sent.contains("committed_projects") && sent.contains("weekly_post_goal"), "chat knows projects and goal");
+    const auto run = db.Messages(id, 2, 0, true).back()["metadata"]["run"];
+    Check(call("runs")[0]["id"] == run && !call("run_steps", {{"id", run}}).empty(), "message links to its run");
+    call("delete", {{"id", id}});
+    Check(call("run_steps", {{"id", run}}).empty(), "deleting a chat removes its log");
+
+    // Day review: totals per hour, a saved written review and no invented day.
+    std::tm local{};
+    const std::time_t yesterday = static_cast<std::time_t>(now) - 86400;
+    localtime_r(&yesterday, &local);
+    char day[16]{};
+    std::strftime(day, sizeof(day), "%Y-%m-%d", &local);
+    local.tm_hour = 10;
+    local.tm_min = 30;
+    local.tm_sec = 0;
+    local.tm_isdst = -1;
+    const double ten = std::mktime(&local);
+    db.InsertEventNew("editor", "article.tex", "Writing", ten, ten + 3600, 3600, 1);
+    db.InsertEventNew("browser", "News", "Other", ten + 3600, ten + 4200, 600, 2);
+    db.InsertEventNew("site.example", "unknown", "Other", ten + 4200, ten + 4260, 60, 5);
+    auto facts = call("day", {{"day", day}});
+    double focused = 0;
+    int hours = 0;
+    for (const auto &hour : facts["hours"]) {
+        focused += hour["focused"].get<double>();
+        hours += hour["focused"] == 1800.0;
+    }
+    Check(facts["focused"] == 3600.0 && facts["unfocused"] == 600.0 && focused == 3600 && hours == 2 &&
+              facts["windows"][0]["name"] == "article.tex" &&
+              facts["windows"][2]["name"] == "site.example" && facts["review"].is_null(), "split intervals by hour");
+    for (const char *bad : {"2026-02-31", "tomorrow", "2999-01-01", "2026/01/01"})
+        Check(rejects("day", {{"day", bad}}) && rejects("day_review", {{"day", bad}}), "reject invalid days");
+    replies = {Json{{"summary", "You wrote."}, {"worked_on", {"article.tex, 60 minutes"}}, {"helped", Json::array()},
+                    {"interrupted", Json::array()}, {"tomorrow", "Open article.tex"}, {"share", "Nothing yet"}}.dump()};
+    call("day_review", {{"day", day}});
+    idle();
+    facts = call("day", {{"day", day}});
+    Check(facts["review"]["summary"] == "You wrote." && facts["review"]["tomorrow"] == "Open article.tex",
+          "saved review of the day");
+    Check(seen.back().back()["content"].get<std::string>().contains("article.tex") &&
+              call("runs")[0]["source"] == "review", "review uses recorded windows and is logged");
+    const auto calls = seen.size();
+    call("day_review", {{"day", "2020-01-01"}});
+    idle();
+    Check(seen.size() == calls && call("runs")[0]["status"] == "failed", "no review without records");
+
+    for (int i = 0; i < 205; ++i) db.StartRun("chat", "Bearer example", 0);
+    Check(db.Runs(500, 0, false).size() == 200 && !db.Runs(500, 0, false).dump().contains("Bearer"),
+          "bounded log without credentials");
+    call("runs_clear");
+    Check(call("runs").empty(), "clear log");
+}
 }
 
 int main(int argc, char **argv) try {
@@ -497,10 +680,14 @@ int main(int argc, char **argv) try {
               research.Find("wikipedia") && research.Find("fetch") && !research.Find("current_time"),
           "research scope");
     Check(research.Execute("web_search",{{"query","test"}}).contains("error"), "research needs approval");
+    for (const std::string reply : {"{\"a\":1}", "</think>\n\n{\"a\":1}", "{\"a\":0}\n</think>\n```json\n{\"a\":1}\n```"})
+        Check(Json::parse(EmbeddedModel::Structured(reply)) == Json{{"a", 1}}, "JSON after reasoning marker");
+    Check(EmbeddedModel::Structured("{} extra") == "{} extra", "keep other replies verbatim");
     Storage();
     Research();
     MissedSchedules();
     Scheduler();
+    Studio();
     if (argc > 1) {
         std::atomic<bool> cancelled = false;
         ModelOptions options{argv[1]};

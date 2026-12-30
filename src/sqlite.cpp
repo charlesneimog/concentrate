@@ -35,7 +35,15 @@ SQLite::SQLite(const std::string &db_path) : m_Db(nullptr), m_DbPath(db_path) {
         MigrateBehavior();
         MigrateAssistant();
         PrepareStatements();
+        // A memory database exists only in its own connection.
+        if (m_DbPath == ":memory:") {
+            m_Read = m_Db;
+        } else if (sqlite3_open_v2(m_DbPath.c_str(), &m_Read, SQLITE_OPEN_READONLY, nullptr) != SQLITE_OK) {
+            throw std::runtime_error("unable to open database for reading");
+        }
+        sqlite3_busy_timeout(m_Read, 2000);
     } catch (...) {
+        if (m_Read != m_Db) sqlite3_close(m_Read);
         sqlite3_close(m_Db);
         throw;
     }
@@ -59,6 +67,8 @@ SQLite::~SQLite() {
         sqlite3_finalize(m_UpdateMonitoringStmt);
         m_UpdateMonitoringStmt = nullptr;
     }
+    if (m_Read != m_Db) sqlite3_close(m_Read);
+    m_Read = nullptr;
     if (m_Db) {
         sqlite3_close(m_Db);
         m_Db = nullptr;
@@ -292,9 +302,9 @@ nlohmann::json SQLite::GetTodayMonitoringTimeSummary() {
     )";
 
     sqlite3_stmt *stmt = nullptr;
-    if (sqlite3_prepare_v2(m_Db, sql, -1, &stmt, nullptr) != SQLITE_OK) {
+    if (sqlite3_prepare_v2(m_Read, sql, -1, &stmt, nullptr) != SQLITE_OK) {
         spdlog::error("db prepare failed for GetTodayMonitoringTimeSummary: {}",
-                      sqlite3_errmsg(m_Db));
+                      sqlite3_errmsg(m_Read));
         return { {"monitoring_enabled_seconds", 0}, {"monitoring_disabled_seconds", 0} };
     }
 
@@ -553,8 +563,8 @@ nlohmann::json SQLite::GetFocusSummary(int days) {
                       "  AND start_time < ? "
                       "GROUP BY state";
 
-    if (sqlite3_prepare_v2(m_Db, sql, -1, &stmt, nullptr) != SQLITE_OK) {
-        spdlog::error("db prepare failed in GetFocusSummary: {}", sqlite3_errmsg(m_Db));
+    if (sqlite3_prepare_v2(m_Read, sql, -1, &stmt, nullptr) != SQLITE_OK) {
+        spdlog::error("db prepare failed in GetFocusSummary: {}", sqlite3_errmsg(m_Read));
         throw std::runtime_error("db prepare failed");
     }
 
@@ -1053,8 +1063,8 @@ nlohmann::json SQLite::GetPomodoroTodayStats() {
         "SELECT focus_sessions, focus_seconds, updated_at "
         "FROM pomodoro_daily WHERE day = date('now', 'localtime')";
 
-    if (sqlite3_prepare_v2(m_Db, sql, -1, &stmt, nullptr) != SQLITE_OK) {
-        spdlog::error("db prepare failed in GetPomodoroTodayStats: {}", sqlite3_errmsg(m_Db));
+    if (sqlite3_prepare_v2(m_Read, sql, -1, &stmt, nullptr) != SQLITE_OK) {
+        spdlog::error("db prepare failed in GetPomodoroTodayStats: {}", sqlite3_errmsg(m_Read));
         return {{"day", ""}, {"focus_sessions", 0}, {"focus_seconds", 0}};
     }
 

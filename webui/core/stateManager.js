@@ -75,6 +75,8 @@ export class StateManager {
         this.currentView = view;
         this._assistant.setView(view);
         this._agenda.setVisible(view === "agenda");
+        this._studio.setVisible(view === "studio");
+        this._day.setVisible(view === "day");
         if (view !== "behavior") this._behavior.hide();
 
         const tasksView = document.getElementById("view-tasks");

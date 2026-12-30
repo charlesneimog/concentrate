@@ -3,21 +3,15 @@
 #include <memory>
 #include <stdexcept>
 
-#ifdef CONCENTRATE_QWEN_FAST
-#include <filesystem>
-#include <cerrno>
-#include <poll.h>
-#include <spawn.h>
-#include <sys/socket.h>
-#include <sys/wait.h>
-#include <unistd.h>
-
-namespace {
-using Json = nlohmann::json;
-
 // Accept exactly one enclosing Markdown fence. Keep the payload verbatim so
 // the caller can still reject duplicate keys, extra content and schema errors.
-std::string structured(std::string text) {
+//
+// A reply can also close its reasoning a second time after reaching the thinking
+// limit. Only the text after that marker is the reply.
+std::string EmbeddedModel::Structured(std::string text) {
+    if (const auto end = text.rfind("</think>"); end != std::string::npos &&
+        text.find_first_not_of(" \t\r\n", end + 8) != std::string::npos)
+        text.erase(0, end + 8);
     auto first = text.find_first_not_of(" \t\r\n");
     auto last = text.find_last_not_of(" \t\r\n");
     if (first == std::string::npos || last-first < 6 || text.compare(last-2,3,"```") != 0)
@@ -29,6 +23,18 @@ std::string structured(std::string text) {
     if (header != "```json" && header != "```") return text;
     return text.substr(line+1,last-2-(line+1));
 }
+
+#ifdef CONCENTRATE_QWEN_FAST
+#include <filesystem>
+#include <cerrno>
+#include <poll.h>
+#include <spawn.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+namespace {
+using Json = nlohmann::json;
 
 // The worker owns all model state. No network listener, GPU API or GGUF
 // mapping lives in the dashboard process.
@@ -103,10 +109,27 @@ class Worker {
     std::string generate(const Json &messages, int limit, const Output &output, bool routing = false) {
         for (; preparing; --preparing)
             frame();
-        auto request = Json{{"messages", messages}, {"limit", limit}, {"routing", routing},
+        auto request = Json{{"messages", messages}, {"limit", limit}, {"routing", routing || output.direct},
                             {"progress", bool(output.activity)}}.dump() + "\n";
+        if (output.trace)
+            output.trace({{"kind", "request"}, {"purpose", routing ? "tools" : "answer"},
+                          {"messages", messages}});
         transfer(request.data(), request.size(), true);
         std::string text;
+        // Also keep what was generated before a cancellation or a worker failure.
+        struct Reply {
+            const Output &output;
+            const std::string &text;
+            bool routing, complete = false;
+            ~Reply() {
+                try {
+                    if (output.trace)
+                        output.trace({{"kind", "reply"}, {"purpose", routing ? "tools" : "answer"},
+                                      {"text", text}, {"complete", complete}});
+                } catch (...) {
+                }
+            }
+        } reply{output, text, routing};
         size_t sent = 0;
         for (;;) {
             int32_t size = frame();
@@ -145,6 +168,7 @@ class Worker {
         }
         if (output && sent < text.size())
             text.resize(sent);
+        reply.complete = true;
         return text;
     }
 
@@ -259,7 +283,8 @@ class Worker {
             }
             Output selector;
             selector.activity = out.activity;
-            auto decision = Json::parse(structured(generate(routing, 256, selector, true)), nullptr, false);
+            selector.trace = out.trace;
+            auto decision = Json::parse(EmbeddedModel::Structured(generate(routing, 256, selector, true)), nullptr, false);
             if (decision.is_array() && decision.size() == 1)
                 decision = Json(decision.front());
             if (decision.is_object() && decision.size() == 2 && decision.contains("name") &&
@@ -285,7 +310,7 @@ class Worker {
             }
         }
         auto answer = generate(prompt, 2048, out);
-        if (!schema.empty()) answer = structured(std::move(answer));
+        if (!schema.empty()) answer = EmbeddedModel::Structured(std::move(answer));
         if (!next.is_null() && !answer.empty()) {
             next.push_back({{"role", "assistant"}, {"content", answer}});
             auto prompts = Json::array({{{"messages", next}, {"routing", false}}});

@@ -259,7 +259,14 @@ def test_niri(binary, root, env):
         assert page.index(b'data-view="assistant"') < page.index(b'data-view="agenda"') < page.index(b'data-view="tasks"')
         assert b'<title>Concentrate \xc2\xb7 AI Chat</title>' in page
         assert b'AssistantView' in call(port, "/views/assistantView.js")
+        assert page.count(b'id="view-studio"') == 1
+        for view in ("studioView", "activityLog", "dayView"):
+            assert b"export" in call(port, f"/views/{view}.js")
         base = "/api/v1/ai/"
+        call(port, base + "studio_save", {"profile": {"about": "Researcher"}, "weekly_posts": 3})
+        studio = call(port, base + "studio", {})
+        assert studio["profile"]["about"] == "Researcher" and studio["weekly_posts"] == 3
+        call(port, base + "studio_save", {"weekly_posts": 99}, status=400)
         assert call(port, base + "models", {}) == []
         assert b'AgendaView' in call(port, "/views/agendaView.js")
         assert call(port, base + "calendar_day", {"date": "2026-01-01"})["connected"] is False
@@ -268,7 +275,8 @@ def test_niri(binary, root, env):
         call(port, base + "agent", {**agents["research"], "tools": ["calendar", "research"]}, status=400)
         models = root / "Models"
         (models / "nested").mkdir(parents=True)
-        for name in ("a.gguf", "nested/a.gguf", "nested/b model.GGUF", "Modelfile", "a.gguf.metadata"):
+        for name in ("a.gguf", "nested/a.gguf", "nested/b model.GGUF", "Modelfile", "a.gguf.metadata",
+                     "split-00002-of-00002.gguf"):
             (models / name).touch()
         assert call(port, base + "models", {}) == [
             {"name": Path(name).stem, "path": str(models / name)}
@@ -284,6 +292,8 @@ def test_niri(binary, root, env):
         events = [json.loads(line) for line in call(port, base + "chat", turn).splitlines() if line]
         assert events[-1]["done"] is False and "GGUF" in events[-2]["error"]
         assert call(port, base + "messages", chat)[0]["content"] == turn["prompt"]
+        logged = call(port, base + "runs", {})[0]
+        assert logged["status"] == "failed" and "GGUF" in logged["error"] and logged["title"] == turn["prompt"]
         call(port, base + "model", {"path": str(models / "nested/b model.GGUF")})
         call(port, "/api/v1/focus/rules", {"task_title": "Markov chain", "allowed_app_ids": ["editor"]})
         confirmed = stream.wait(lambda frame: frame["behavior"]["confirmed_state"] == "FOCUSED_WORK",

@@ -444,13 +444,19 @@ std::string Anytype::WritableSpace(const std::string &key, const std::string &sp
 // object type, date, properties or idempotency key.
 std::string Anytype::CreateDailyTask(const std::string &space, const std::string &day,
                                     const std::string &title, int slot) {
+    return CreateTask(space, title, "concentrate-visibility-" + day + "-" + std::to_string(slot), day);
+}
+
+// The dashboard also calls this, without a day, when the user adds a task themselves.
+std::string Anytype::CreateTask(const std::string &space, const std::string &title,
+                                const std::string &replay, const std::string &day) {
     std::lock_guard lock(m_Mutex);
     const auto key = m_Load("api_key");
     const auto path = WritableSpace(key, space);
     const auto &fields = TaskProperties(path, key);
     Json properties = {{"done", false}};
-    std::string name = "[" + day + "] " + title;
-    for (const char *date : {"due_date", "deadline", "scheduled_date", "date"}) {
+    std::string name = day.empty() ? title : "[" + day + "] " + title;
+    if (!day.empty()) for (const char *date : {"due_date", "deadline", "scheduled_date", "date"}) {
         if (std::ranges::any_of(fields, [&](const auto &field) {
                 return Field(field, "property") == date && Field(field, "format") == "date";
             })) {
@@ -460,7 +466,6 @@ std::string Anytype::CreateDailyTask(const std::string &space, const std::string
         }
     }
     const Json body = {{"type", "task"}, {"name", name}, {"properties", properties}};
-    const auto replay = "concentrate-visibility-" + day + "-" + std::to_string(slot);
     const auto result = Request(path + "/objects", key, &body, replay);
     m_TaskPath.clear();
     return PathPart(result.at("id").get<std::string>());

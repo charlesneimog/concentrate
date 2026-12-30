@@ -43,6 +43,14 @@
                     <span class="material-symbols-outlined dark:text-primary-dark" aria-hidden="true">forum</span>
                     <span class="text-sm dark:text-white">AI Chat</span>
                 </a>
+                <a class="nav-link flex items-center gap-3 px-3 py-2.5 rounded-lg group transition-all" href="#day" data-view="day">
+                    <span class="material-symbols-outlined dark:text-primary-dark" aria-hidden="true">today</span>
+                    <span class="text-sm dark:text-white">Day Review</span>
+                </a>
+                <a class="nav-link flex items-center gap-3 px-3 py-2.5 rounded-lg group transition-all" href="#studio" data-view="studio">
+                    <span class="material-symbols-outlined dark:text-primary-dark" aria-hidden="true">campaign</span>
+                    <span class="text-sm dark:text-white">Projects &amp; Visibility</span>
+                </a>
                 <a class="nav-link flex items-center gap-3 px-3 py-2.5 rounded-lg group transition-all" href="#agenda" data-view="agenda">
                     <span class="material-symbols-outlined dark:text-primary-dark" aria-hidden="true">calendar_month</span>
                     <span class="text-sm dark:text-white">Agenda</span>
@@ -144,6 +152,8 @@
         </aside>
         <nav aria-label="Dashboard" class="flex md:hidden flex-wrap gap-2 p-2 border-b border-gray-200 dark:border-gray-700">
             <a href="#assistant" data-view="assistant" class="nav-link rounded px-2 py-1">Chat</a>
+            <a href="#day" data-view="day" class="nav-link rounded px-2 py-1">Day</a>
+            <a href="#studio" data-view="studio" class="nav-link rounded px-2 py-1">Projects</a>
             <a href="#agenda" data-view="agenda" class="nav-link rounded px-2 py-1">Agenda</a>
             <a href="#tasks" data-view="tasks" class="nav-link rounded px-2 py-1">Tasks</a>
             <a href="#history" data-view="history" class="nav-link rounded px-2 py-1">History</a>
@@ -175,6 +185,63 @@
                 </div>
                 <dialog id="agenda-dialog" aria-labelledby="agenda-title"></dialog>
             </section>
+            <section id="view-day" class="hidden min-w-0">
+                <header class="studio-row">
+                    <div class="grow">
+                        <h2 class="text-2xl font-bold tracking-tight">Day Review</h2>
+                        <p id="day-heading"></p>
+                    </div>
+                    <button id="day-prev" aria-label="Previous day">‹</button>
+                    <input id="day-date" type="date" aria-label="Choose day">
+                    <button id="day-next" aria-label="Next day">›</button>
+                    <button id="day-write" class="primary">Review my day</button>
+                </header>
+                <p id="day-error" class="studio-error" role="alert" hidden></p>
+                <p id="day-progress" role="status" hidden></p>
+                <section id="day-review" hidden></section>
+                <section>
+                    <h3>Where the time went</h3>
+                    <p id="day-totals"></p>
+                    <div id="day-hours" role="img"></div>
+                    <p id="day-legend"></p>
+                </section>
+                <div id="day-lists" class="studio-fields"></div>
+            </section>
+            <section id="view-studio" class="hidden min-w-0">
+                <header class="studio-row">
+                    <div class="grow">
+                        <h2 class="text-2xl font-bold tracking-tight">Projects &amp; Visibility</h2>
+                        <p id="studio-intro"></p>
+                    </div>
+                    <button id="studio-profile">Edit profile</button>
+                </header>
+                <p id="studio-error" class="studio-error" role="alert" hidden></p>
+                <section>
+                    <div class="studio-row"><h3 class="grow">Projects to finish</h3><button id="studio-add-project">Add project</button></div>
+                    <p id="studio-next"></p>
+                    <div id="studio-projects" class="studio-fields"></div>
+                    <details id="studio-parked" hidden><summary></summary><div></div></details>
+                </section>
+                <section>
+                    <div class="studio-row"><h3 class="grow">Posts</h3><button id="studio-add-post">Add idea</button></div>
+                    <p id="studio-goal"></p>
+                    <form id="studio-draft">
+                        <div class="studio-fields">
+                            <label>Platform<select id="studio-platform"></select></label>
+                            <label>Project<select id="studio-project"></select></label>
+                        </div>
+                        <label>What do you want to share? (optional)<textarea id="studio-note" rows="2" maxlength="900" placeholder="A result, a sound, a problem you solved this week…"></textarea></label>
+                        <div class="studio-row"><button id="studio-write" class="primary">Write a draft</button><small id="studio-progress" role="status">Written by your local model. Nothing is published for you.</small></div>
+                    </form>
+                    <div id="studio-board"></div>
+                </section>
+                <section>
+                    <div class="studio-row"><h3 class="grow">Groundwork</h3><small id="studio-groundwork-count"></small></div>
+                    <p>One-time steps that let people find, cite and follow you.</p>
+                    <ul id="studio-groundwork"></ul>
+                </section>
+                <dialog id="studio-dialog" aria-labelledby="studio-dialog-title"></dialog>
+            </section>
             <div id="ai-full" class="contents"></div>
             <section id="view-assistant" class="min-w-0 h-full">
                 <header id="ai-header">
@@ -182,6 +249,7 @@
                     <button id="ai-back" data-arc="back" aria-label="Back to chat" hidden></button>
                     <h2 id="ai-title" class="text-3xl font-bold tracking-tight">AI Chat</h2>
                     <button id="ai-toggle" data-arc="clock" aria-label="Chat history" title="Chat history"></button>
+                    <button id="ai-log" data-arc="eye" aria-label="Activity log" title="Activity log: what was sent, answered and done"></button>
                     <button id="ai-quick" data-arc="plus" aria-label="New chat" title="New chat"></button>
                     <span id="ai-status" role="status"></span>
                     <button id="ai-power" disabled>Load model</button>
@@ -202,6 +270,7 @@
                         <div id="ai-ideas">
                             <button data-arc="chart" data-prompt="Compare my recent activity with my current task. Am I on track?">Check my focus</button>
                             <button data-arc="tasks" data-prompt="What is one small step I can take now to move my current task forward?">Next step</button>
+                            <button data-arc="tools" data-prompt="Which of my committed projects is furthest behind, and what is the smallest step to move it today?">Project check</button>
                             <button data-arc="clock" data-prompt="Review the last 30 minutes of recorded activity. What helped or interrupted my task?">Review activity</button>
                         </div>
                     </div>

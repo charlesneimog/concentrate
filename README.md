@@ -76,7 +76,7 @@ The server listens by default on http://localhost:7079. Use `--port` to change i
 ## Local assistant
 
 Open [Concentrate](http://localhost:7079/) to start in **AI Chat**.
-The default model is `~/Models/Qwen3.5-35B-A3B-UD-IQ2_XXS.gguf` when present.
+The default model is `~/Models/Qwen4/Qwen4-35B-A3B-DMix-IQ2_XXS-00001-of-00002.gguf` when present.
 Use the chat picker to switch models or **Model settings** to save a preference.
 New chats start with **Tools on** and a 16,384-token context. Open the gear menu
 and choose **Tools** to see the catalog or **Agents** to change permissions.

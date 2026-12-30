@@ -131,6 +131,7 @@ add_library(
     src/assistant_store.cpp
     src/assistant.cpp
     src/assistant_tools.cpp
+    src/studio.cpp
     src/focus_rules.cpp
     src/schedule.cpp
     src/markov.cpp
@@ -247,6 +248,7 @@ if(BUILD_TESTING)
     find_program(NODE_EXECUTABLE node)
     if(NODE_EXECUTABLE)
         add_test(NAME concentrate-agenda COMMAND ${NODE_EXECUTABLE} --test ${CMAKE_SOURCE_DIR}/tests/agenda.test.mjs)
+        add_test(NAME concentrate-studio COMMAND ${NODE_EXECUTABLE} --test ${CMAKE_SOURCE_DIR}/tests/studio.test.mjs)
         add_test(NAME concentrate-task-selection COMMAND ${NODE_EXECUTABLE} --test
                                                          ${CMAKE_SOURCE_DIR}/tests/task-selection.test.mjs)
     endif()

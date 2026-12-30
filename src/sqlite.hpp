@@ -135,6 +135,25 @@ class SQLite {
     void SaveAssistantValue(const std::string &key, const Json &value, const Json &audit = nullptr);
     Json AssistantAudit(int offset);
 
+    // Activity log: one run per chat turn or scheduled job, with its prompts, replies and actions.
+    std::int64_t StartRun(const std::string &source, const std::string &title, std::int64_t conversation);
+    void AddRunStep(std::int64_t run, const std::string &kind, const Json &data);
+    void FinishRun(std::int64_t run, const std::string &model, const std::string &error);
+    Json Runs(int limit, int offset, bool actionsOnly);
+    Json RunSteps(std::int64_t run);
+    void ClearRuns();
+
+    // Recorded work on the planned task, grouped by editor project and task title.
+    Json ProjectWork(double from, double to);
+    // Hourly focus and the longest windows of one day.
+    Json DayActivity(double from, double to);
+    Json DayActions(double from, double to);
+    Json DayReview(const std::string &day);
+    bool ReadsAreProtected() const { return sqlite3_db_readonly(m_Read, "main") == 1; }
+    std::int64_t SavePost(const Json &post);
+    void DeletePost(std::int64_t id);
+    Json Posts();
+
     SQLite(const SQLite &) = delete;
 
   private:
@@ -154,6 +173,8 @@ class SQLite {
 
   private:
     sqlite3 *m_Db;
+    // Everything the model can read comes through this connection, which cannot write.
+    sqlite3 *m_Read = nullptr;
     std::mutex m_DbMutex;
     std::string m_DbPath;
     JsonParse m_JsonParse;

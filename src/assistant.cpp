@@ -85,6 +85,11 @@ Json LocalModels() {
     fs::recursive_directory_iterator it(root, fs::directory_options::skip_permission_denied, error);
     for (; it != fs::recursive_directory_iterator(); it.increment(error)) {
         const auto &path = it->path();
+        // Only the first part of a split model can be opened.
+        const auto name = path.stem().string();
+        const auto part = name.rfind("-of-");
+        if (part != name.npos && part >= 6 && name[part - 6] == '-' && name.substr(part - 5, 5) != "00001")
+            continue;
         if (IsGGUF(path) && it->is_regular_file(error)) {
             models.push_back({
                 {"path", path.string()       },
@@ -195,6 +200,12 @@ Json Assistant::Defaults() {
         "Compare this week's activity with goals and completed tasks. Identify progress, blockers "
         "and a concrete adjustment for next week.",
         {"activity", "tasks", "history", "actions"});
+    add("visibility",
+        "Help a researcher become known for their own work. Suggest posts, demos, talks and community "
+        "contributions grounded in active projects. Prefer finishing a waiting draft over new ideas. Draft "
+        "text ready to paste, in the profile's language. Never invent results, numbers or publications. "
+        "Mark missing facts with [brackets].",
+        {"activity", "tasks", "history"});
     for (const auto *name : {"general", "daily_plan", "focus_check"}) {
         agents[name]["tools"].push_back("calendar");
     }
@@ -260,6 +271,7 @@ Assistant::Assistant(SQLite &db, Anytype &anytype, std::function<void()> wake, L
 #ifdef CONCENTRATE_MINICPM5
                      "MiniCPM5-15B-A2.5B-Q4_K_M.gguf",
 #endif
+                     "Qwen4/Qwen4-35B-A3B-DMix-IQ2_XXS-00001-of-00002.gguf",
                      "Qwen3.6-35B-A3B-UD-IQ2_M.gguf", "Qwen3.5-35B-A3B-UD-IQ2_XXS.gguf"}) {
                 const auto candidate = std::filesystem::path(home) / "Models" / filename;
                 if (candidate.is_absolute() && std::filesystem::is_regular_file(candidate, error)) {
@@ -289,6 +301,12 @@ Assistant::Assistant(SQLite &db, Anytype &anytype, std::function<void()> wake, L
             }
         }
         m_Config["calendar_version"] = 1;
+        m_Db.SaveAssistantValue("config", m_Config);
+    }
+    if (!m_Config.contains("studio_version")) {
+        if (!m_Config.at("agents").contains("visibility"))
+            m_Config["agents"]["visibility"] = Defaults()["agents"]["visibility"];
+        m_Config["studio_version"] = 1;
         m_Db.SaveAssistantValue("config", m_Config);
     }
     if (m_Rules.is_null()) {
@@ -393,7 +411,7 @@ void Assistant::Load(const Json &config) {
         m_Loaded = false;
     }
     m_Options = options;
-    m_Model = m_Load(options, m_Cancelled);
+    m_Model = Traced(m_Load(options, m_Cancelled));
     std::lock_guard lock(m_Mutex);
     m_Loaded = true;
 }
@@ -534,6 +552,9 @@ Json Assistant::Request(const std::string &action, const Json &body) {
     if (action == "models") {
         return LocalModels();
     }
+    if (action.starts_with("studio") || action.starts_with("run_") || action.starts_with("runs") ||
+        action.starts_with("post_") || action == "day")
+        return StudioRequest(action, body);
     const auto id = body.value("id", std::int64_t{});
     const int offset = std::clamp(body.value("offset", 0), 0, 10000000);
     if (action == "space") {
@@ -610,6 +631,10 @@ Json Assistant::Request(const std::string &action, const Json &body) {
         Json result = {
             {"status",    m_Status                         },
             {"active",    m_Active                         },
+            {"reviewing", m_Active == "day_review" ||
+                              std::ranges::any_of(m_Queue, [](auto &job) { return job.key == "day_review"; })},
+            {"drafting",  m_Active == "draft" ||
+                              std::ranges::any_of(m_Queue, [](auto &job) { return job.key == "draft"; })},
             {"loaded",    m_Loaded                         },
             {"context",   16384                            },
             {"unloading", m_Unload                         },
@@ -643,6 +668,30 @@ Json Assistant::Request(const std::string &action, const Json &body) {
     } else if (action == "model" || action == "permissions" || action == "agent" ||
                action == "schedule") {
         Configure(action, body);
+    } else if (action == "day_review") {
+        const auto day = Text(body, "day", 10);
+        DayRange(day);
+        Require(m_Config["model"]["path"] != "", "Choose a default model in Model Settings first.");
+        Require(m_Active != "day_review" &&
+                    !std::ranges::any_of(m_Queue, [](auto &job) { return job.key == "day_review"; }),
+                "A review is already being written.");
+        auto next = std::ranges::find_if(m_Queue, [](auto &job) { return job.scheduled; });
+        m_Queue.insert(next, Job{"day_review", {{"day", day}}, {}});
+    } else if (action == "draft") {
+        const auto platform = Text(body, "platform", 20);
+        Require(platform == "instagram" || platform == "youtube" || platform == "linkedin" ||
+                    platform == "blog" || platform == "forum",
+                "Unknown platform.");
+        Require(m_Config["model"]["path"] != "", "Choose a default model in Model Settings first.");
+        Require(m_Active != "draft" &&
+                    !std::ranges::any_of(m_Queue, [](auto &job) { return job.key == "draft"; }),
+                "Drafts are already being written.");
+        const Json request = {{"platform", platform},
+                              {"project", body.contains("project") ? Text(body, "project", 120) : ""},
+                              {"note", body.contains("note") ? Text(body, "note", 1000) : ""}};
+        Require(!Secrets::Sensitive(request.dump()), "Keep credentials out of drafts.");
+        auto next = std::ranges::find_if(m_Queue, [](auto &job) { return job.scheduled; });
+        m_Queue.insert(next, Job{"draft", request, {}});
     } else if (action == "run") {
         QueueSchedule(Text(body, "name", 64));
     } else if (action == "load") {
@@ -811,6 +860,7 @@ void Assistant::Run(std::stop_token stop) {
             lock.unlock();
             std::string error;
             bool workerFailed = false;
+            BeginRun(job);
             try {
                 if (job.scheduled && job.body.contains("visibility")) {
                     Visibility(job.body, config);
@@ -820,6 +870,10 @@ void Assistant::Run(std::stop_token stop) {
                     auto actual = config;
                     if (job.body.contains("model")) actual["model"]["path"]=job.body.at("model");
                     Load(actual);
+                } else if (job.key == "draft") {
+                    Draft(job, config);
+                } else if (job.key == "day_review") {
+                    ReviewDay(job, config);
                 } else {
                     ChatTurn(job, config);
                 }
@@ -832,6 +886,7 @@ void Assistant::Run(std::stop_token stop) {
                     });
                 }
             }
+            EndRun(error);
             lock.lock();
             m_Active.clear();
             m_Status = error.empty() ? "Idle" : "Idle · " + error;
@@ -943,6 +998,7 @@ void Assistant::ChatTurn(const Job &job, const Json &config) {
         {"agent",   agent          },
         {"started", Now()          }
     };
+    if (m_Run) meta["run"] = m_Run;
     std::string answer;
     std::vector<std::string> warnings;
     try {
@@ -1030,6 +1086,12 @@ void Assistant::ChatTurn(const Job &job, const Json &config) {
                 if (online || automatic)
                     webTurn.Observe(event);
                 event["at"] = Now();
+                const auto name = event.at("tool").get<std::string>();
+                if (Writes(name))
+                    RecordAction(name, event.at("arguments"), event.at("result"));
+                else
+                    Record("tool", {{"tool", name}, {"arguments", event.at("arguments")},
+                                    {"state", event.at("state")}, {"result", event.at("result")}});
                 tools.push_back(event);
                 event.erase("result");
                 Status("Generating");
@@ -1145,7 +1207,12 @@ void Assistant::ChatTurn(const Job &job, const Json &config) {
                 "Gently redirect sustained drift. Avoid unsolicited brainstorming or extra projects.";
         }
         if (has("activity") && !research) {
-            const auto focus = FocusSnapshot(m_Db, Current(), Now());
+            auto focus = FocusSnapshot(m_Db, Current(), Now());
+            if (focus.contains("selected_task")) {
+                if (auto projects = ProjectStatus(); !projects.empty())
+                    focus["committed_projects"] = std::move(projects);
+            }
+            if (agent["name"] == "visibility") focus["visibility"] = VisibilityContext();
             auto data = focus.dump(-1, ' ', false, Json::error_handler_t::replace);
             // Escape chat template delimiters even inside user-defined task names.
             for (size_t i = 0; (i = data.find('<', i)) != std::string::npos; i += 6)

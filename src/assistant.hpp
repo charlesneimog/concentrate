@@ -46,9 +46,24 @@ class Assistant {
     void Status(const std::string &status);
     void Load(const Json &config);
     void ChatTurn(const Job &job, const Json &config);
+    void Draft(const Job &job, const Json &config);
+    void ReviewDay(const Job &job, const Json &config);
+    Json DayFacts(const std::string &day);
+    static std::pair<std::time_t, std::time_t> DayRange(const std::string &day);
+    void BeginRun(const Job &job);
+    void Record(const std::string &kind, const Json &data);
+    void RecordAction(const std::string &action, const Json &arguments, const Json &outcome);
+    void EndRun(const std::string &error);
+    Chat Traced(Chat model);
+    static bool Writes(const std::string &tool);
+    Json StudioRequest(const std::string &action, const Json &body);
+    Json ProjectStatus(bool all = false);
+    Json VisibilityContext();
     void Evaluate(const Job &job, const Json &config);
     Json Assessment(const Json &config, const std::string &name, const std::string &instructions,
                     const Json &context, const Json &schema);
+    Json Structured(const Json &config, const std::string &status, const std::string &prompt,
+                    const Json &context, const Json &schema, bool direct = false);
     void ConfigureVisibility(bool enabled, const std::string &space);
     void Visibility(const Json &schedule, const Json &config);
     Registry LocalTools(const Json &agent);
@@ -94,7 +109,10 @@ class Assistant {
     unsigned m_Streams = 0;
     std::atomic<bool> m_Cancelled{false};
 
-    // Only the inference worker accesses the model or its context.
+    // Only the inference worker accesses the model, its context and the current run.
+    std::int64_t m_Run = 0;
+    int m_Requests = 0;
+    std::map<std::string, int> m_Sent;
     ModelOptions m_Options;
     Chat m_Model;
     std::jthread m_Worker;

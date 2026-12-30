@@ -27,7 +27,7 @@ still consult more detailed records as described below.
 New chats start with **Tools on**. Click that button for a plain chat.
 The sliders beside it open agent selection and the system prompt. The
 default for new installations and missing model paths is
-`~/Models/Qwen3.5-35B-A3B-UD-IQ2_XXS.gguf` when available.
+`~/Models/Qwen4/Qwen4-35B-A3B-DMix-IQ2_XXS-00001-of-00002.gguf` when available.
 
 1. Pick a trusted Qwen3.5 or Qwen3.6 35B-A3B GGUF from the chat toolbar. Concentrate
    lists files in `~/Models` and its subfolders. Under **Manage → Model Settings**,
@@ -50,6 +50,59 @@ default for new installations and missing model paths is
    **Pause automation** suspends checks and assistant interventions while
    interactive chat remains available. Concentrate's monitoring switch and
    privacy pause still control activity collection.
+
+## See what the model received and did
+
+Open the eye button in **AI Chat**, or **Manage → Activity Log**. Each chat
+turn, automatic check and post draft is one entry with:
+
+- every prompt exactly as it left for the model, including the separate
+  request that chooses a tool. The chat template is added after this point.
+- the raw text the model returned. Reasoning is counted but not kept.
+- lookups with their arguments and results
+- actions and their real outcome, such as a created Anytype task, a reminder,
+  a calendar change or a proposed restriction. Refused requests are marked.
+- replies that could not be used, and why
+
+**What the model received and did** under a reply or evaluation opens the same
+record. **Only runs with actions** hides everything else. The latest 200 runs
+stay in the local database. They can contain window titles, task names and
+chat text. Deleting a chat deletes its entries. **Clear log** deletes all of them.
+Text that looks like a credential is replaced before it is stored.
+
+Structured replies with a mistake get one correction request that names the
+problem. Overlong explanations are shortened instead of discarding the review.
+
+## Review your day
+
+**Day Review** shows recorded time per hour, planned tasks, finished tasks,
+windows, apps, sites and AI actions for any day. **Review my day** asks the
+local model for a summary, what helped or interrupted, a first step for tomorrow
+and one thing worth sharing. It reads window titles, so the review and its
+Activity Log entry can contain them. Reviews are saved per day. Time without a
+selected task counts as unclear, not as distraction.
+
+## Projects and visibility
+
+**Projects & Visibility** in the sidebar keeps the work you chose to finish
+next to the work of being seen.
+
+- **Projects to finish** holds up to three active projects with an outcome, a
+  next small step and target hours a week. Focused time counts when the Anytype
+  task title or the editor project contains the project name. Park the rest.
+  Chat, focus checks and daily plans receive the active projects.
+- **Posts** moves ideas through drafts, ready and published. **Write a draft**
+  uses your profile, projects, recorded task hours, completed tasks and earlier
+  posts. It never receives window titles. The model can still invent details, so
+  confirm each claim. Concentrate never publishes. Copy the caption, post it
+  yourself and set the stage to Published to count it toward the weekly goal.
+- **Groundwork** lists one-time steps such as ORCID, a pinned demo and a DOI.
+
+**Add to Anytype** creates a task only when you click it. The morning
+visibility plan can create tasks when you enable it under **Schedules**. It
+now uses these projects, the posting goal and waiting drafts.
+If the browser extension asks for a reason to open Instagram, choose
+**Professional promotion** with a task selected.
 
 ## Inference and scheduling
 
@@ -125,6 +178,10 @@ never sends a process termination signal or executes a model-provided command.
 
 ## Storage and privacy
 
+The model never opens the database. Its tools, snapshots and reviews read it through
+a read-only SQLite connection. Concentrate itself saves chats, reviews and approved
+changes through a separate connection. No copy of the database is made.
+
 Startup adds the following tables in a transaction inside Concentrate's existing
 `$XDG_DATA_HOME/concentrate/data.sqlite` (normally under `~/.local/share`).
 The migration leaves existing activity and behavior records in place.
@@ -136,6 +193,7 @@ The migration leaves existing activity and behavior records in place.
 - `ai_settings` holds agent, model, schedule, permission and rule configuration.
   `ai_evaluations` stores assessments, outcomes, errors and feedback separately
   from conversations. `ai_audit` records changes and interventions.
+- `ai_runs` and `ai_steps` hold the activity log. `ai_posts` holds post drafts.
 - `ai_exports` tracks completed exchanges saved to each selected Anytype space.
   **Export JSON** downloads a local file. **Save to Anytype** requires
   confirmation and write access. Members of that space may see exported text.

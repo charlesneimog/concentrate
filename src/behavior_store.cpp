@@ -293,7 +293,7 @@ void SQLite::MigrateBehavior() {
 
 Json SQLite::BehaviorValue(const std::string &key) {
     std::lock_guard lock(m_DbMutex);
-    return GetValue(m_Db, key);
+    return GetValue(m_Read, key);
 }
 
 void SQLite::SetBehaviorValue(const std::string &key, const Json &value) {

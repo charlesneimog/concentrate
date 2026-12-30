@@ -308,6 +308,12 @@ void TestVisibility() {
         const auto rows = db.Evaluations(3, 0, "visibility_07");
         Check(rows.size() == 1 && rows[0]["error"] == "" && rows[0]["executed"].size() == 2 &&
                   fake.creationCalls == 1 && generations == 1, "resume once without duplicating tasks");
+        // The second run finds nothing left to create.
+        const auto runs = db.Runs(2, 0, true);
+        const auto &made = runs.at(1).at("actions").at(0);
+        Check(made["action"] == "anytype_create_task" && made["arguments"]["title"] == "Draft a demo" &&
+                  made["outcome"]["status"] == "created" && !runs[0].dump().contains("anytype_create_task"),
+              "activity log shows the created task once");
     }
     // Simulate logging in the day after all three reviews were missed.
     const auto now = std::time(nullptr);
